@@ -1,0 +1,43 @@
+{
+  "_description": "Configuration for RNA model manager script",
+  "_source": "Extracted from examples/use_case_3_download_models.py",
+
+  "directories": {
+    "base_dir": "examples",
+    "models_dir": "examples/models",
+    "data_dir": "examples/data"
+  },
+
+  "download": {
+    "base_url": "https://ml.informatik.uni-freiburg.de/research-artifacts/RNAformer",
+    "timeout": 30,
+    "verify_integrity": true,
+    "retry_attempts": 3
+  },
+
+  "models": {
+    "available": ["biophysical", "bprna", "intra_family", "inter_family"],
+    "default": "intra_family",
+    "required_files": ["state_dict", "config"]
+  },
+
+  "datasets": {
+    "available": ["biophysical_model", "bprna", "experimental_pretrain", "pdb_ts1", "pdb_ts2", "pdb_ts3"],
+    "default": "synthetic",
+    "format": "pkl"
+  },
+
+  "samples": {
+    "create_config": true,
+    "create_sequences": true,
+    "num_sample_sequences": 5,
+    "sequence_format": "fasta"
+  },
+
+  "output": {
+    "format": "json",
+    "include_metadata": true,
+    "verbose_status": true,
+    "size_format": "human_readable"
+  }
+}

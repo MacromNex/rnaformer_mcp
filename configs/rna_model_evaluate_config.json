@@ -1,0 +1,37 @@
+{
+  "_description": "Configuration for RNA model evaluation script",
+  "_source": "Extracted from examples/use_case_2_model_evaluation.py",
+
+  "model": {
+    "path": "examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth",
+    "config_path": "examples/models/RNAformer_32M_config_intra_family_finetuned.yml",
+    "type": "RNAformer_32M",
+    "device": "auto"
+  },
+
+  "evaluation": {
+    "cycling_steps": 6,
+    "confidence_threshold": 0.5,
+    "batch_size": 1,
+    "max_samples_per_dataset": 100
+  },
+
+  "datasets": {
+    "available": ["synthetic", "bprna", "pdb_ts1", "pdb_ts2", "pdb_ts3"],
+    "default": "synthetic",
+    "test_data_dir": "examples/data/test"
+  },
+
+  "metrics": {
+    "primary": ["f1_score", "mcc", "precision", "recall", "solved_rate"],
+    "detailed": true,
+    "aggregate_method": "mean"
+  },
+
+  "output": {
+    "format": "json",
+    "include_sample_details": true,
+    "table_format": "grid",
+    "precision": 3
+  }
+}

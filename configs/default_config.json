@@ -1,0 +1,45 @@
+{
+  "_description": "Default configuration settings for all RNA scripts",
+  "_usage": "Base configuration that can be extended by specific script configs",
+
+  "global": {
+    "device": "auto",
+    "verbose": false,
+    "timeout": 30
+  },
+
+  "paths": {
+    "repo_dir": "repo/RNAformer",
+    "examples_dir": "examples",
+    "models_dir": "examples/models",
+    "data_dir": "examples/data",
+    "results_dir": "results",
+    "configs_dir": "configs"
+  },
+
+  "model_defaults": {
+    "cycling_steps": 6,
+    "confidence_threshold": 0.5,
+    "batch_size": 1,
+    "max_sequence_length": 1024
+  },
+
+  "output_defaults": {
+    "format": "json",
+    "include_metadata": true,
+    "precision": 4,
+    "timestamp": true
+  },
+
+  "rna_sequence": {
+    "allowed_characters": ["A", "C", "G", "U", "N"],
+    "auto_convert_dna": true,
+    "validate_input": true
+  },
+
+  "downloads": {
+    "base_url": "https://ml.informatik.uni-freiburg.de/research-artifacts/RNAformer",
+    "verify_integrity": true,
+    "create_directories": true
+  }
+}

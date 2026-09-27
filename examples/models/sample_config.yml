@@ -1,0 +1,13 @@
+data:
+  test_split: 0.1
+  validation_split: 0.1
+model:
+  d_model: 768
+  max_length: 1024
+  n_heads: 12
+  n_layers: 12
+  name: RNAformer_32M
+training:
+  batch_size: 8
+  learning_rate: 0.0001
+  max_epochs: 100

@@ -1,0 +1,30 @@
+{
+  "_description": "Configuration for RNA structure prediction script",
+  "_source": "Extracted from examples/use_case_1_rna_prediction.py",
+
+  "model": {
+    "path": "examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth",
+    "config_path": "examples/models/RNAformer_32M_config_intra_family_finetuned.yml",
+    "type": "RNAformer_32M",
+    "device": "auto"
+  },
+
+  "processing": {
+    "cycling_steps": 6,
+    "confidence_threshold": 0.5,
+    "max_sequence_length": 1024
+  },
+
+  "input": {
+    "default_sequence": "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACCA",
+    "allowed_characters": ["A", "C", "G", "U", "N"],
+    "auto_convert_dna": true
+  },
+
+  "output": {
+    "format": "json",
+    "include_metadata": true,
+    "max_pairs_display": 20,
+    "precision": 4
+  }
+}
