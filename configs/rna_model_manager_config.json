@@ -12,7 +12,8 @@
     "base_url": "https://ml.informatik.uni-freiburg.de/research-artifacts/RNAformer",
     "timeout": 30,
     "verify_integrity": true,
-    "retry_attempts": 3
+    "retry_attempts": 3,
+    "retry_delay": 0.5
   },
 
   "models": {
@@ -22,8 +23,9 @@
   },
 
   "datasets": {
-    "available": ["biophysical_model", "bprna", "experimental_pretrain", "pdb_ts1", "pdb_ts2", "pdb_ts3"],
-    "default": "synthetic",
+    "available": ["test_sets"],
+    "default": "test_sets",
+    "evaluation_selectors": ["synthetic_test", "pdb_ts1", "pdb_ts2", "pdb_ts3", "pdb_ts_hard", "bprna_ts0"],
     "format": "pkl"
   },
 

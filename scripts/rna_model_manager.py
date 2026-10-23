@@ -7,17 +7,19 @@ Original Use Case: examples/use_case_3_download_models.py
 Dependencies Removed: All functions inlined, no repo dependencies
 
 Usage:
-    python scripts/rna_model_manager.py --action <action> [--model <model_name>] [--output <output_file>]
+    python scripts/rna_model_manager.py --action <action> [--model <model_name>] [--dataset test_sets] [--output <output_file>]
 
 Example:
     python scripts/rna_model_manager.py --action list_models --output models_info.json
     python scripts/rna_model_manager.py --action download --model intra_family
+    python scripts/rna_model_manager.py --action download --dataset test_sets
 """
 
 # ==============================================================================
 # Minimal Imports (only essential packages)
 # ==============================================================================
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Union, Optional, Dict, Any, List
 import json
@@ -36,82 +38,77 @@ DEFAULT_CONFIG = {
     "data_dir": "examples/data",
     "base_url": "https://ml.informatik.uni-freiburg.de/research-artifacts/RNAformer",
     "timeout": 30,
-    "verify_integrity": True
+    "verify_integrity": True,
+    "retry_attempts": 3,
+    "retry_delay": 0.5,
 }
 
-# Available models and datasets (inlined from original script)
+# Authoritative official artifacts. Sizes and hashes are pinned so cached files
+# are never trusted based on existence alone.
 MODELS_INFO = {
     "biophysical": {
         "description": "RNAformer 32M trained on biophysical model data",
-        "state_dict_file": "RNAformer_32M_state_dict_biophysical_model.pth",
-        "config_file": "RNAformer_32M_config_biophysical_model.yml",
-        "url_state": "32M_biophysical_model/RNAformer_32M_state_dict_biophysical_model.pth",
-        "url_config": "32M_biophysical_model/RNAformer_32M_config_biophysical_model.yml",
-        "size_mb": 125
+        "state_dict_file": "RNAformer_32M_state_dict_biophysical.pth",
+        "config_file": "RNAformer_32M_config_biophysical.yml",
+        "url_state": "models/RNAformer_32M_state_dict_biophysical.pth",
+        "url_config": "models/RNAformer_32M_config_biophysical.yml",
+        "state_size_bytes": 63204337,
+        "config_size_bytes": 491,
+        "state_sha256": "bd3c90c97893bc47597305f20400adf87a4a352907598d12556000a9a6b6cc8f",
+        "config_sha256": "c4cb93a4fbe29edf737beb35cd92fc8373fe731624b59105bb94714c03b7203f",
     },
     "bprna": {
         "description": "RNAformer 32M trained on BPRNA dataset",
         "state_dict_file": "RNAformer_32M_state_dict_bprna.pth",
         "config_file": "RNAformer_32M_config_bprna.yml",
-        "url_state": "32M_bprna/RNAformer_32M_state_dict_bprna.pth",
-        "url_config": "32M_bprna/RNAformer_32M_config_bprna.yml",
-        "size_mb": 125
+        "url_state": "models/RNAformer_32M_state_dict_bprna.pth",
+        "url_config": "models/RNAformer_32M_config_bprna.yml",
+        "state_size_bytes": 63501297,
+        "config_size_bytes": 491,
+        "state_sha256": "b2775613e9addafe30d17f7152dc985e8381826842d5d5056030006adfad6769",
+        "config_sha256": "2af84e2caed3a784c5e45101be0a04c37c94f4605d3d3e3ed82a18c4d2948054",
     },
     "intra_family": {
         "description": "RNAformer 32M fine-tuned on intra-family data",
         "state_dict_file": "RNAformer_32M_state_dict_intra_family_finetuned.pth",
         "config_file": "RNAformer_32M_config_intra_family_finetuned.yml",
-        "url_state": "32M_intra_family_finetuned/RNAformer_32M_state_dict_intra_family_finetuned.pth",
-        "url_config": "32M_intra_family_finetuned/RNAformer_32M_config_intra_family_finetuned.yml",
-        "size_mb": 125
+        "url_state": "models/RNAformer_32M_state_dict_intra_family_finetuned.pth",
+        "url_config": "models/RNAformer_32M_config_intra_family_finetuned.yml",
+        "state_size_bytes": 73483284,
+        "config_size_bytes": 731,
+        "state_sha256": "d357c43e991cb44617e2f2733cbb090abfcaf56f63ef7b2142013232e07bf9c3",
+        "config_sha256": "7f2e2a76aec247f3e467a54c173e02d1758f1b9ac14875f492219b5106e751d8",
     },
     "inter_family": {
         "description": "RNAformer 32M fine-tuned on inter-family data",
         "state_dict_file": "RNAformer_32M_state_dict_inter_family_finetuned.pth",
         "config_file": "RNAformer_32M_config_inter_family_finetuned.yml",
-        "url_state": "32M_inter_family_finetuned/RNAformer_32M_state_dict_inter_family_finetuned.pth",
-        "url_config": "32M_inter_family_finetuned/RNAformer_32M_config_inter_family_finetuned.yml",
-        "size_mb": 125
+        "url_state": "models/RNAformer_32M_state_dict_inter_family_finetuned.pth",
+        "url_config": "models/RNAformer_32M_config_inter_family_finetuned.yml",
+        "state_size_bytes": 73483284,
+        "config_size_bytes": 731,
+        "state_sha256": "bd99f8d72084af52a368a527e6394626a98e6dd132e8f7b37d6bd1b258c34a0b",
+        "config_sha256": "7f2e2a76aec247f3e467a54c173e02d1758f1b9ac14875f492219b5106e751d8",
     }
 }
 
 DATASETS_INFO = {
-    "biophysical_model": {
-        "description": "Synthetic biophysical model data",
-        "files": ["biophysical_model.pkl"],
-        "url": "datasets/biophysical_model.pkl",
-        "size_mb": 50
+    "test_sets": {
+        "description": "Official consolidated RNAformer evaluation test sets",
+        "files": ["test_sets.plk"],
+        "url": "datasets/test_sets.plk",
+        "size_bytes": 4228411,
+        "sha256": "12000d35e6a0501838587a8eabb47e75572f56da8460b3ee98c51836e8aa9181",
+        # These names select subsets inside test_sets.plk; they are not downloads.
+        "evaluation_selectors": {
+            "synthetic_test": 3344,
+            "pdb_ts1": 67,
+            "pdb_ts2": 39,
+            "pdb_ts3": 19,
+            "pdb_ts_hard": 28,
+            "bprna_ts0": 1305,
+        },
     },
-    "bprna": {
-        "description": "BPRNA benchmark dataset",
-        "files": ["bprna_train.pkl", "bprna_test.pkl"],
-        "url": "datasets/bprna",
-        "size_mb": 30
-    },
-    "experimental_pretrain": {
-        "description": "Experimental data for pretraining",
-        "files": ["experimental_pretrain.pkl"],
-        "url": "datasets/experimental_pretrain.pkl",
-        "size_mb": 200
-    },
-    "pdb_ts1": {
-        "description": "PDB test set 1",
-        "files": ["pdb_ts1.pkl"],
-        "url": "datasets/pdb_ts1.pkl",
-        "size_mb": 15
-    },
-    "pdb_ts2": {
-        "description": "PDB test set 2",
-        "files": ["pdb_ts2.pkl"],
-        "url": "datasets/pdb_ts2.pkl",
-        "size_mb": 12
-    },
-    "pdb_ts3": {
-        "description": "PDB test set 3",
-        "files": ["pdb_ts3.pkl"],
-        "url": "datasets/pdb_ts3.pkl",
-        "size_mb": 18
-    }
 }
 
 # ==============================================================================
@@ -124,64 +121,185 @@ class DownloadProgressBar:
         self.description = description
         self.last_percent = 0
 
-    def update_to(self, b=1, bsize=1, tsize=None):
-        if tsize:
-            percent = min(100, (b * bsize * 100) // tsize)
+    def update(self, downloaded: int, total: Optional[int]) -> None:
+        if total:
+            percent = min(100, (downloaded * 100) // total)
             if percent != self.last_percent:
                 print(f"\r{self.description}: {percent}%", end='', flush=True)
                 self.last_percent = percent
 
 
-def download_file(url: str, filepath: Union[str, Path], description: Optional[str] = None) -> bool:
-    """Download a file with progress indicator. Inlined from original."""
+def calculate_sha256(filepath: Union[str, Path]) -> str:
+    """Return the SHA-256 digest for a file."""
+    digest = hashlib.sha256()
+    with open(filepath, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_file(
+    filepath: Union[str, Path],
+    expected_size: Optional[int],
+    expected_sha256: Optional[str],
+) -> tuple[bool, int, Optional[str]]:
+    """Validate an artifact against exact size and SHA-256 metadata."""
     filepath = Path(filepath)
+    if not filepath.is_file():
+        return False, 0, None
+
+    actual_size = filepath.stat().st_size
+    if expected_size is not None and actual_size != expected_size:
+        return False, actual_size, None
+
+    actual_sha256 = calculate_sha256(filepath)
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        return False, actual_size, actual_sha256
+
+    return True, actual_size, actual_sha256
+
+
+def _archive_corrupt_file(filepath: Path) -> Path:
+    """Move an invalid cache entry aside without overwriting earlier archives."""
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = filepath.with_name(f"{filepath.name}.corrupt-{timestamp}")
+    suffix = 1
+    while archive.exists():
+        archive = filepath.with_name(
+            f"{filepath.name}.corrupt-{timestamp}-{suffix}"
+        )
+        suffix += 1
+    filepath.replace(archive)
+    return archive
+
+
+def _download_attempt(
+    url: str,
+    part_path: Path,
+    description: str,
+    expected_size: Optional[int],
+    expected_sha256: Optional[str],
+    timeout: float,
+) -> None:
+    """Stream one complete response into the part file and validate it."""
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "rnaformer-mcp-model-manager/1.0"},
+    )
+    if part_path.exists():
+        part_path.unlink()
+
+    progress_bar = DownloadProgressBar(description)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        content_length = response.headers.get("Content-Length")
+        if (
+            content_length is not None
+            and expected_size is not None
+            and int(content_length) != expected_size
+        ):
+            raise ValueError(
+                f"Content-Length {content_length} does not match expected "
+                f"size {expected_size}"
+            )
+
+        downloaded = 0
+        with open(part_path, "wb") as output:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if expected_size is not None and downloaded > expected_size:
+                    raise ValueError(
+                        f"Downloaded data exceeds expected size {expected_size}"
+                    )
+                output.write(chunk)
+                progress_bar.update(downloaded, expected_size)
+            output.flush()
+            os.fsync(output.fileno())
+
+    valid, actual_size, actual_sha256 = validate_file(
+        part_path,
+        expected_size,
+        expected_sha256,
+    )
+    if not valid:
+        details = f"{actual_size} bytes"
+        if actual_sha256 is not None:
+            details += f", sha256 {actual_sha256}"
+        raise ValueError(f"validation failed ({details})")
+
+
+def download_file(
+    url: str,
+    filepath: Union[str, Path],
+    description: Optional[str] = None,
+    *,
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
+    timeout: float = 30,
+    retry_attempts: int = 3,
+    retry_delay: float = 0.5,
+) -> bool:
+    """Atomically download and validate an artifact, retrying failures."""
+    filepath = Path(filepath)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    part_path = filepath.with_name(f"{filepath.name}.part")
+    label = description or f"Downloading {filepath.name}"
 
     if filepath.exists():
-        print(f"File already exists: {filepath}")
-        return True
+        valid, _, _ = validate_file(filepath, expected_size, expected_sha256)
+        if valid:
+            print(f"File already exists and is valid: {filepath}")
+            return True
+        archive = _archive_corrupt_file(filepath)
+        print(f"Archived corrupt file: {archive}")
 
-    # Create directory if it doesn't exist
-    filepath.parent.mkdir(parents=True, exist_ok=True)
+    attempts = max(1, int(retry_attempts))
+    last_error: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            _download_attempt(
+                url,
+                part_path,
+                label,
+                expected_size,
+                expected_sha256,
+                timeout,
+            )
+            os.replace(part_path, filepath)
+            print()
+            print(f"Downloaded and verified: {filepath}")
+            return True
+        except Exception as exc:
+            last_error = exc
+            if part_path.exists():
+                part_path.unlink()
+            print(f"\nDownload attempt {attempt}/{attempts} failed for {url}: {exc}")
+            if attempt < attempts and retry_delay:
+                time.sleep(retry_delay)
 
-    try:
-        progress_bar = DownloadProgressBar(description or f"Downloading {filepath.name}")
-        urllib.request.urlretrieve(url, filepath, reporthook=progress_bar.update_to)
-        print()  # New line after progress
-        print(f"Downloaded: {filepath}")
-        return True
-
-    except Exception as e:
-        print(f"\nError downloading {url}: {e}")
-        if filepath.exists():
-            filepath.unlink()
-        return False
+    print(f"Error downloading {url}: {last_error}")
+    return False
 
 
-def verify_file_integrity(filepath: Union[str, Path], expected_hash: Optional[str] = None) -> bool:
-    """Verify file integrity if hash is provided. Inlined from original."""
-    if not expected_hash:
-        return True
-
+def verify_file_integrity(
+    filepath: Union[str, Path],
+    expected_hash: Optional[str] = None,
+    expected_size: Optional[int] = None,
+) -> bool:
+    """Verify an artifact using its SHA-256 digest and optional exact size."""
     filepath = Path(filepath)
-    if not filepath.exists():
-        return False
-
-    # Calculate MD5 hash
-    hash_md5 = hashlib.md5()
-    with open(filepath, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash_md5.update(chunk)
-
-    calculated_hash = hash_md5.hexdigest()
-
-    if calculated_hash == expected_hash:
-        print(f"✓ File integrity verified: {filepath}")
+    valid, _, actual_hash = validate_file(filepath, expected_size, expected_hash)
+    if valid:
+        print(f"File integrity verified: {filepath}")
         return True
-    else:
-        print(f"✗ File integrity check failed: {filepath}")
-        print(f"  Expected: {expected_hash}")
-        print(f"  Got: {calculated_hash}")
-        return False
+
+    print(f"File integrity check failed: {filepath}")
+    if expected_hash:
+        print(f"  Expected SHA-256: {expected_hash}")
+        print(f"  Got SHA-256: {actual_hash}")
+    return False
 
 
 def get_file_size(filepath: Union[str, Path]) -> int:
@@ -207,7 +325,10 @@ def list_available_models() -> Dict[str, Any]:
     return {
         "models": MODELS_INFO,
         "total_models": len(MODELS_INFO),
-        "total_size_mb": sum(info["size_mb"] for info in MODELS_INFO.values())
+        "total_size_bytes": sum(
+            info["state_size_bytes"] + info["config_size_bytes"]
+            for info in MODELS_INFO.values()
+        ),
     }
 
 
@@ -216,12 +337,38 @@ def list_available_datasets() -> Dict[str, Any]:
     return {
         "datasets": DATASETS_INFO,
         "total_datasets": len(DATASETS_INFO),
-        "total_size_mb": sum(info["size_mb"] for info in DATASETS_INFO.values())
+        "total_size_bytes": sum(
+            info["size_bytes"] for info in DATASETS_INFO.values()
+        ),
+    }
+
+
+def _artifact_status(
+    filepath: Path,
+    expected_size: int,
+    expected_sha256: str,
+) -> Dict[str, Any]:
+    exists = filepath.is_file()
+    valid, actual_size, actual_sha256 = validate_file(
+        filepath,
+        expected_size,
+        expected_sha256,
+    )
+    return {
+        "path": str(filepath),
+        "exists": exists,
+        "expected_size_bytes": expected_size,
+        "size_bytes": actual_size,
+        "size_formatted": format_bytes(actual_size),
+        "expected_sha256": expected_sha256,
+        "sha256": actual_sha256,
+        "sha256_valid": actual_sha256 == expected_sha256,
+        "valid": valid,
     }
 
 
 def check_download_status(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Check which models and datasets are already downloaded."""
+    """Check artifacts using exact size and SHA-256 validation."""
     models_dir = Path(config['models_dir'])
     data_dir = Path(config['data_dir'])
 
@@ -237,65 +384,70 @@ def check_download_status(config: Dict[str, Any]) -> Dict[str, Any]:
         }
     }
 
-    # Check models
     for model_name, model_info in MODELS_INFO.items():
         state_path = models_dir / model_info["state_dict_file"]
         config_path = models_dir / model_info["config_file"]
-
-        state_exists = state_path.exists()
-        config_exists = config_path.exists()
-
-        total_size = get_file_size(state_path) + get_file_size(config_path)
+        state = _artifact_status(
+            state_path,
+            model_info["state_size_bytes"],
+            model_info["state_sha256"],
+        )
+        model_config = _artifact_status(
+            config_path,
+            model_info["config_size_bytes"],
+            model_info["config_sha256"],
+        )
+        total_size = state["size_bytes"] + model_config["size_bytes"]
         status["total_disk_usage"] += total_size
 
         status["models"][model_name] = {
-            "state_dict_exists": state_exists,
-            "config_exists": config_exists,
-            "state_dict_path": str(state_path),
-            "config_path": str(config_path),
+            "state_dict_exists": state["exists"],
+            "config_exists": model_config["exists"],
+            "state_dict_path": state["path"],
+            "config_path": model_config["path"],
+            "state_dict": state,
+            "config": model_config,
             "total_size_bytes": total_size,
             "total_size_formatted": format_bytes(total_size),
-            "complete": state_exists and config_exists
+            "complete": state["valid"] and model_config["valid"],
         }
 
-        if state_exists and config_exists:
+        if status["models"][model_name]["complete"]:
             status["summary"]["models_downloaded"] += 1
-        status["summary"]["total_files"] += (1 if state_exists else 0) + (1 if config_exists else 0)
+        status["summary"]["total_files"] += (
+            (1 if state["exists"] else 0)
+            + (1 if model_config["exists"] else 0)
+        )
 
-    # Check datasets
     for dataset_name, dataset_info in DATASETS_INFO.items():
         dataset_files = []
         total_size = 0
-        all_exist = True
 
         for file_name in dataset_info["files"]:
             file_path = data_dir / file_name
-            exists = file_path.exists()
-            size = get_file_size(file_path) if exists else 0
-
-            dataset_files.append({
-                "name": file_name,
-                "path": str(file_path),
-                "exists": exists,
-                "size_bytes": size,
-                "size_formatted": format_bytes(size)
-            })
-
-            total_size += size
-            if not exists:
-                all_exist = False
+            file_status = _artifact_status(
+                file_path,
+                dataset_info["size_bytes"],
+                dataset_info["sha256"],
+            )
+            file_status["name"] = file_name
+            dataset_files.append(file_status)
+            total_size += file_status["size_bytes"]
 
         status["total_disk_usage"] += total_size
         status["datasets"][dataset_name] = {
             "files": dataset_files,
-            "complete": all_exist,
+            "complete": bool(dataset_files)
+            and all(file_status["valid"] for file_status in dataset_files),
             "total_size_bytes": total_size,
             "total_size_formatted": format_bytes(total_size)
         }
 
-        if all_exist:
+        if status["datasets"][dataset_name]["complete"]:
             status["summary"]["datasets_downloaded"] += 1
-        status["summary"]["total_files"] += len([f for f in dataset_files if f["exists"]])
+        status["summary"]["total_files"] += len(
+            [f for f in dataset_files if f["exists"]]
+        )
 
     status["summary"]["total_size_mb"] = status["total_disk_usage"] / (1024 * 1024)
     status["total_disk_usage_formatted"] = format_bytes(status["total_disk_usage"])
@@ -386,6 +538,7 @@ def run_rna_model_manager(
 
     Returns:
         Dict containing:
+            - status: 'success', 'partial', or 'error'
             - result: Action results
             - output_file: Path to output file (if saved)
             - metadata: Execution metadata
@@ -411,20 +564,25 @@ def run_rna_model_manager(
 
     # Execute action
     result = {}
+    action_status = "success"
 
     if action == 'list_models':
         result = list_available_models()
         print(f"\nAvailable RNAformer Models ({result['total_models']}):")
         for name, info in result['models'].items():
             print(f"  {name}: {info['description']}")
-            print(f"    Size: {info['size_mb']} MB")
+            size_bytes = info['state_size_bytes'] + info['config_size_bytes']
+            print(f"    Size: {format_bytes(size_bytes)} ({size_bytes} bytes)")
 
     elif action == 'list_datasets':
         result = list_available_datasets()
         print(f"\nAvailable Datasets ({result['total_datasets']}):")
         for name, info in result['datasets'].items():
             print(f"  {name}: {info['description']}")
-            print(f"    Size: {info['size_mb']} MB")
+            print(
+                f"    Size: {format_bytes(info['size_bytes'])} "
+                f"({info['size_bytes']} bytes)"
+            )
 
     elif action == 'status':
         result = check_download_status(config)
@@ -443,31 +601,52 @@ def run_rna_model_manager(
         if not model_name and not dataset_name:
             raise ValueError("Must specify either --model or --dataset for download action")
 
-        result = {"downloads": [], "errors": []}
+        result = {
+            "status": "pending",
+            "success": False,
+            "downloads": [],
+            "errors": [],
+        }
+        base_url = str(config['base_url']).rstrip('/')
 
         if model_name:
             if model_name not in MODELS_INFO:
                 raise ValueError(f"Unknown model: {model_name}")
 
             model_info = MODELS_INFO[model_name]
-            base_url = config['base_url']
 
-            # Download state dict
             state_url = f"{base_url}/{model_info['url_state']}"
             state_path = models_dir / model_info['state_dict_file']
 
             print(f"Downloading {model_name} state dict...")
-            if download_file(state_url, state_path, f"State dict: {model_name}"):
+            if download_file(
+                state_url,
+                state_path,
+                f"State dict: {model_name}",
+                expected_size=model_info['state_size_bytes'],
+                expected_sha256=model_info['state_sha256'],
+                timeout=config['timeout'],
+                retry_attempts=config['retry_attempts'],
+                retry_delay=config['retry_delay'],
+            ):
                 result['downloads'].append(str(state_path))
             else:
                 result['errors'].append(f"Failed to download state dict: {state_path}")
 
-            # Download config
             config_url = f"{base_url}/{model_info['url_config']}"
             config_path = models_dir / model_info['config_file']
 
             print(f"Downloading {model_name} config...")
-            if download_file(config_url, config_path, f"Config: {model_name}"):
+            if download_file(
+                config_url,
+                config_path,
+                f"Config: {model_name}",
+                expected_size=model_info['config_size_bytes'],
+                expected_sha256=model_info['config_sha256'],
+                timeout=config['timeout'],
+                retry_attempts=config['retry_attempts'],
+                retry_delay=config['retry_delay'],
+            ):
                 result['downloads'].append(str(config_path))
             else:
                 result['errors'].append(f"Failed to download config: {config_path}")
@@ -477,20 +656,30 @@ def run_rna_model_manager(
                 raise ValueError(f"Unknown dataset: {dataset_name}")
 
             dataset_info = DATASETS_INFO[dataset_name]
-            base_url = config['base_url']
 
             for file_name in dataset_info['files']:
                 file_url = f"{base_url}/{dataset_info['url']}"
-                if len(dataset_info['files']) == 1:
-                    file_path = data_dir / file_name
-                else:
-                    file_path = data_dir / file_name
+                file_path = data_dir / file_name
 
                 print(f"Downloading {dataset_name} dataset file: {file_name}")
-                if download_file(file_url, file_path, f"Dataset: {file_name}"):
+                if download_file(
+                    file_url,
+                    file_path,
+                    f"Dataset: {file_name}",
+                    expected_size=dataset_info['size_bytes'],
+                    expected_sha256=dataset_info['sha256'],
+                    timeout=config['timeout'],
+                    retry_attempts=config['retry_attempts'],
+                    retry_delay=config['retry_delay'],
+                ):
                     result['downloads'].append(str(file_path))
                 else:
                     result['errors'].append(f"Failed to download dataset file: {file_path}")
+
+        if result['errors']:
+            action_status = "partial" if result['downloads'] else "error"
+        result['status'] = action_status
+        result['success'] = action_status == "success"
 
     elif action == 'create_samples':
         result = create_sample_files(config)
@@ -509,6 +698,7 @@ def run_rna_model_manager(
 
         # Save detailed JSON
         output_data = {
+            'status': action_status,
             'result': result,
             'metadata': {
                 'action': action,
@@ -525,6 +715,7 @@ def run_rna_model_manager(
         print(f"\nResults saved to: {output_path}")
 
     return {
+        "status": action_status,
         "result": result,
         "output_file": str(output_path) if output_path else None,
         "metadata": {
@@ -559,7 +750,10 @@ def main():
     parser.add_argument(
         '--dataset', '-d',
         choices=list(DATASETS_INFO.keys()),
-        help='Dataset to download (for download action)'
+        help=(
+            'Dataset artifact to download (for download action); '
+            'evaluation selectors are chosen when evaluating test_sets'
+        )
     )
     parser.add_argument(
         '--output', '-o',
@@ -605,10 +799,19 @@ def main():
             **cli_overrides
         )
 
+        if result.get('status') != 'success':
+            print(
+                f"Error: {args.action} finished with status "
+                f"{result.get('status', 'error')}"
+            )
+            for error in result.get('result', {}).get('errors', []):
+                print(f"  {error}")
+            return 1
+
         if result.get('output_file'):
-            print(f"✅ Success: Results saved to {result['output_file']}")
+            print(f"Success: Results saved to {result['output_file']}")
         else:
-            print(f"✅ Success: {args.action.replace('_', ' ').title()} completed")
+            print(f"Success: {args.action.replace('_', ' ').title()} completed")
 
         return 0
 

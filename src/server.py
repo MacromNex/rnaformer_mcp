@@ -155,7 +155,8 @@ def manage_rna_models(
     Args:
         action: Action to perform ('list_models', 'list_datasets', 'download', 'status', 'create_samples')
         model_name: Specific model to download ('intra_family', 'inter_family', 'biophysical', 'bprna')
-        dataset_name: Specific dataset to download
+        dataset_name: Dataset artifact to download ('test_sets'); evaluation
+            selectors such as 'pdb_ts1' are used only when evaluating that artifact
         output_file: Optional path to save output
 
     Returns:
