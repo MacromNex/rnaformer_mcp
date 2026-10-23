@@ -24,6 +24,12 @@ import sys
 import os
 
 # Essential scientific packages
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_SRC_DIR = _PROJECT_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from path_policy import resolve_output_path
 import rnaformer_runtime
 
 # ==============================================================================
@@ -107,6 +113,8 @@ def run_rna_structure_predict(
         >>> result = run_rna_structure_predict("GCCCGCAU", "output.json")
         >>> print(result['result']['base_pairs'])
     """
+    output_path = resolve_output_path(output_file) if output_file else None
+
     # Setup
     config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
 
@@ -165,9 +173,7 @@ def run_rna_structure_predict(
     )
 
     # Save output if requested
-    output_path = None
-    if output_file:
-        output_path = Path(output_file)
+    if output_path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save detailed JSON

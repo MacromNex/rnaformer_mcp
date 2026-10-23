@@ -2,6 +2,7 @@
 
 import uuid
 import json
+import os
 import subprocess
 import threading
 from pathlib import Path
@@ -9,6 +10,11 @@ from datetime import datetime
 from typing import Optional, Dict, Any
 from enum import Enum
 from loguru import logger
+from path_policy import (
+    INTERNAL_OUTPUT_ROOT_ENV,
+    PathPolicyError,
+    resolve_job_directory,
+)
 
 class JobStatus(Enum):
     PENDING = "pending"
@@ -94,12 +100,15 @@ class JobManager:
 
                 # Run script
                 log_file = job_dir / "job.log"
+                job_environment = os.environ.copy()
+                job_environment[INTERNAL_OUTPUT_ROOT_ENV] = str(job_dir.resolve())
                 with open(log_file, 'w') as log:
                     process = subprocess.Popen(
                         cmd,
                         stdout=log,
                         stderr=subprocess.STDOUT,
-                        cwd=str(Path(script_path).parent.parent)
+                        cwd=str(Path(script_path).parent.parent),
+                        env=job_environment,
                     )
                     self._running_jobs[job_id] = process
                     process.wait()
@@ -126,6 +135,11 @@ class JobManager:
 
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
         """Get status of a submitted job."""
+        try:
+            resolve_job_directory(self.jobs_dir, job_id)
+        except PathPolicyError as exc:
+            return {"status": "error", "error": str(exc)}
+
         metadata = self._load_metadata(job_id)
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
@@ -146,6 +160,11 @@ class JobManager:
 
     def get_job_result(self, job_id: str) -> Dict[str, Any]:
         """Get results of a completed job."""
+        try:
+            job_dir = resolve_job_directory(self.jobs_dir, job_id)
+        except PathPolicyError as exc:
+            return {"status": "error", "error": str(exc)}
+
         metadata = self._load_metadata(job_id)
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
@@ -157,7 +176,6 @@ class JobManager:
             }
 
         # Load output
-        job_dir = self.jobs_dir / job_id
         output_file = job_dir / "output.json"
 
         if output_file.exists():
@@ -169,7 +187,11 @@ class JobManager:
 
     def get_job_log(self, job_id: str, tail: int = 50) -> Dict[str, Any]:
         """Get log output from a job."""
-        job_dir = self.jobs_dir / job_id
+        try:
+            job_dir = resolve_job_directory(self.jobs_dir, job_id)
+        except PathPolicyError as exc:
+            return {"status": "error", "error": str(exc)}
+
         log_file = job_dir / "job.log"
 
         if not log_file.exists():
@@ -187,6 +209,11 @@ class JobManager:
 
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
         """Cancel a running job."""
+        try:
+            resolve_job_directory(self.jobs_dir, job_id)
+        except PathPolicyError as exc:
+            return {"status": "error", "error": str(exc)}
+
         if job_id in self._running_jobs:
             self._running_jobs[job_id].terminate()
             metadata = self._load_metadata(job_id)

@@ -17,6 +17,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from jobs.manager import job_manager
+from path_policy import PathPolicyError, resolve_output_path
 from loguru import logger
 
 # Create MCP server
@@ -213,13 +214,18 @@ def submit_model_evaluation(
         - get_job_result(job_id) to get results when completed
         - get_job_log(job_id) to see execution logs
     """
+    try:
+        output_path = resolve_output_path(output_dir) if output_dir else None
+    except PathPolicyError as exc:
+        return {"status": "error", "error": f"Invalid output_dir: {exc}"}
+
     script_path = str(SCRIPTS_DIR / "rna_model_evaluate.py")
 
     return job_manager.submit_job(
         script_path=script_path,
         args={
             "input": dataset,
-            "output_dir": output_dir,
+            "output_dir": str(output_path) if output_path else None,
             "cycling": cycling_steps,
             "threshold": confidence_threshold,
             "device": device
@@ -255,6 +261,12 @@ def submit_batch_rna_prediction(
     Returns:
         Dictionary with job_id for tracking the batch job
     """
+    try:
+        if output_dir:
+            resolve_output_path(output_dir)
+    except PathPolicyError as exc:
+        return {"status": "error", "error": f"Invalid output_dir: {exc}"}
+
     # Create a temporary file with sequences for batch processing
     import tempfile
     import os

@@ -29,6 +29,13 @@ import urllib.request
 import hashlib
 import time
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_SRC_DIR = _PROJECT_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from path_policy import resolve_output_path
+
 # ==============================================================================
 # Configuration (extracted from use case)
 # ==============================================================================
@@ -547,6 +554,8 @@ def run_rna_model_manager(
         >>> result = run_rna_model_manager("list_models", output_file="models.json")
         >>> print(result['result']['total_models'])
     """
+    output_path = resolve_output_path(output_file) if output_file else None
+
     # Setup
     config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
 
@@ -691,9 +700,7 @@ def run_rna_model_manager(
         raise ValueError(f"Unknown action: {action}")
 
     # Save output if requested
-    output_path = None
-    if output_file:
-        output_path = Path(output_file)
+    if output_path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save detailed JSON
