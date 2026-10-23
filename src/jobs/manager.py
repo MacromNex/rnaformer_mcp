@@ -23,6 +23,7 @@ from path_policy import (
 DEFAULT_TERMINATION_GRACE_SECONDS = 2.0
 DEFAULT_TERMINATION_KILL_WAIT_SECONDS = 2.0
 PROCESS_POLL_INTERVAL_SECONDS = 0.02
+PROCESS_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 TERMINAL_JOB_STATUSES = {
     "completed",
     "failed",
@@ -95,36 +96,40 @@ class JobManager:
                     "error": "Job manager is shutting down",
                 }
 
-        job_id = str(uuid.uuid4())[:8]
-        job_dir = self.jobs_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
+            job_id = str(uuid.uuid4())[:8]
+            job_dir = self.jobs_dir / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save job metadata
-        metadata = {
-            "job_id": job_id,
-            "job_name": job_name or f"job_{job_id}",
-            "script": script_path,
-            "args": args,
-            "status": JobStatus.PENDING.value,
-            "submitted_at": datetime.now().isoformat(),
-            "started_at": None,
-            "completed_at": None,
-            "error": None,
-            "owner_pid": os.getpid(),
-            "process_group_pid": None,
-            "cancel_requested": False,
-        }
+            # Registration stays under the lifecycle lock so shutdown observes
+            # either a fully registered job or no job at all.
+            metadata = {
+                "job_id": job_id,
+                "job_name": job_name or f"job_{job_id}",
+                "script": script_path,
+                "args": args,
+                "status": JobStatus.PENDING.value,
+                "submitted_at": datetime.now().isoformat(),
+                "started_at": None,
+                "completed_at": None,
+                "error": None,
+                "owner_pid": os.getpid(),
+                "owner_identity": self._process_identity(os.getpid()),
+                "process_group_pid": None,
+                "process_group_identity": None,
+                "cancel_requested": False,
+            }
 
-        self._save_metadata(job_id, metadata)
+            self._save_metadata(job_id, metadata)
+            self._start_job(job_id, script_path, args, job_dir)
 
-        # Start job in background
-        self._start_job(job_id, script_path, args, job_dir)
-
-        return {
-            "status": "submitted",
-            "job_id": job_id,
-            "message": f"Job submitted. Use get_job_status('{job_id}') to check progress."
-        }
+            return {
+                "status": "submitted",
+                "job_id": job_id,
+                "message": (
+                    f"Job submitted. Use get_job_status('{job_id}') "
+                    "to check progress."
+                ),
+            }
 
     def _start_job(self, job_id: str, script_path: str, args: Dict, job_dir: Path):
         """Start job execution in background thread."""
@@ -181,13 +186,12 @@ class JobManager:
 
         thread = threading.Thread(target=run_job, daemon=True)
         with self._state_lock:
-            self._job_threads[job_id] = thread
-        try:
-            thread.start()
-        except Exception:
-            with self._state_lock:
+            try:
+                thread.start()
+                self._job_threads[job_id] = thread
+            except Exception:
                 self._job_threads.pop(job_id, None)
-            raise
+                raise
 
     def _begin_job(self, job_id: str) -> bool:
         """Move a pending job to running unless it was cancelled first."""
@@ -218,6 +222,7 @@ class JobManager:
             metadata["status"] = JobStatus.RUNNING.value
             metadata["started_at"] = datetime.now().isoformat()
             metadata["owner_pid"] = os.getpid()
+            metadata["owner_identity"] = self._process_identity(os.getpid())
             self._save_metadata(job_id, metadata)
             return True
 
@@ -260,7 +265,13 @@ class JobManager:
                 if metadata is None:
                     metadata = {}
                 metadata["process_group_pid"] = process.pid
+                metadata["process_group_identity"] = self._process_identity(
+                    process.pid
+                )
                 metadata["owner_pid"] = os.getpid()
+                metadata["owner_identity"] = self._process_identity(
+                    os.getpid()
+                )
                 metadata["cancel_requested"] = False
                 self._save_metadata(job_id, metadata)
             except Exception:
@@ -752,36 +763,69 @@ class JobManager:
                 continue
 
             owner_pid = metadata.get("owner_pid")
-            if self._pid_is_alive(owner_pid):
+            owner_identity = metadata.get("owner_identity")
+            owner_status = self._owner_identity_status(
+                owner_pid,
+                owner_identity,
+            )
+            if owner_status == "live":
                 continue
 
             cleanup_error = None
-            process_group_pid = metadata.get("process_group_pid")
-            if process_group_pid is not None:
-                if os.name == "posix":
-                    try:
-                        group_pid = int(process_group_pid)
-                    except (TypeError, ValueError):
-                        terminated = False
-                        cleanup_error = (
-                            f"invalid process group PID {process_group_pid!r}"
-                        )
+            if owner_status == "unverified":
+                cleanup_error = (
+                    "owner process identity is missing or unverifiable; "
+                    "process group not signaled"
+                )
+            else:
+                process_group_pid = metadata.get("process_group_pid")
+                if process_group_pid is not None:
+                    if os.name == "posix":
+                        try:
+                            group_pid = int(process_group_pid)
+                        except (TypeError, ValueError):
+                            terminated = False
+                            cleanup_error = (
+                                f"invalid process group PID {process_group_pid!r}"
+                            )
+                        else:
+                            if not self._process_group_exists(group_pid):
+                                terminated = True
+                            elif self._identity_status(
+                                group_pid,
+                                metadata.get("process_group_identity"),
+                            ) != "matched":
+                                terminated = False
+                                cleanup_error = (
+                                    "process group identity could not be "
+                                    "verified; process group not signaled"
+                                )
+                            else:
+                                terminated, cleanup_error = (
+                                    self._terminate_posix_group(
+                                        group_pid,
+                                        None,
+                                    )
+                                )
                     else:
-                        terminated, cleanup_error = self._terminate_posix_group(
-                            group_pid,
-                            None,
+                        cleanup_error = (
+                            "cannot signal a persisted process group "
+                            "on this platform"
                         )
-                else:
-                    cleanup_error = (
-                        "cannot signal a persisted process group on this platform"
-                    )
-                    terminated = False
-                if not terminated and cleanup_error is None:
-                    cleanup_error = "process group did not exit"
+                        terminated = False
+                    if not terminated and cleanup_error is None:
+                        cleanup_error = "process group did not exit"
 
-            error = (
-                f"Job interrupted: owner process {owner_pid} is no longer running"
-            )
+            if owner_status == "dead":
+                error = (
+                    f"Job interrupted: owner process {owner_pid} "
+                    "is no longer running"
+                )
+            else:
+                error = (
+                    f"Job interrupted: owner process {owner_pid} "
+                    "could not be verified"
+                )
             if cleanup_error:
                 error = f"{error}; process-group cleanup failed: {cleanup_error}"
             metadata["status"] = JobStatus.FAILED.value
@@ -794,8 +838,107 @@ class JobManager:
                     f"Could not reconcile metadata for job {job_dir.name}: {exc}"
                 )
 
+    @classmethod
+    def _owner_identity_status(cls, pid: Any, expected_identity: Any) -> str:
+        if not cls._pid_exists(pid):
+            return "dead"
+        status = cls._identity_status(
+            pid,
+            expected_identity,
+            require_live=True,
+        )
+        if status == "matched":
+            return "live"
+        if status == "mismatched":
+            return "reused"
+        if status == "dead":
+            return "dead"
+        return "unverified"
+
+    @classmethod
+    def _identity_status(
+        cls,
+        pid: Any,
+        expected_identity: Any,
+        *,
+        require_live: bool = False,
+    ) -> str:
+        current_identity = cls._process_identity(pid)
+        normalized_expected = cls._normalize_identity(expected_identity)
+        if current_identity is None or normalized_expected is None:
+            return "unverified"
+        if (
+            require_live
+            and not cls._pid_exists(pid)
+        ):
+            return "dead"
+        if current_identity == normalized_expected:
+            return "matched"
+        return "mismatched"
+
     @staticmethod
-    def _pid_is_alive(pid: Any) -> bool:
+    def _process_identity(pid: Any) -> Optional[Dict[str, Any]]:
+        try:
+            process_id = int(pid)
+        except (TypeError, ValueError):
+            return None
+        if process_id <= 0:
+            return None
+
+        try:
+            boot_id = PROCESS_BOOT_ID_PATH.read_text().strip()
+        except OSError:
+            return None
+        if not boot_id:
+            return None
+
+        process_stat = JobManager._read_process_stat(process_id)
+        if process_stat is None:
+            return None
+        _, start_time_ticks = process_stat
+        return {
+            "boot_id": boot_id,
+            "pid": process_id,
+            "start_time_ticks": start_time_ticks,
+        }
+
+    @staticmethod
+    def _normalize_identity(identity: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(identity, dict):
+            return None
+        try:
+            normalized = {
+                "boot_id": str(identity["boot_id"]),
+                "pid": int(identity["pid"]),
+                "start_time_ticks": int(identity["start_time_ticks"]),
+            }
+        except (KeyError, TypeError, ValueError):
+            return None
+        if normalized["pid"] <= 0 or normalized["start_time_ticks"] < 0:
+            return None
+        if not normalized["boot_id"]:
+            return None
+        return normalized
+
+    @staticmethod
+    def _read_process_stat(pid: int) -> Optional[Tuple[str, int]]:
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return None
+        _, separator, remainder = stat_text.rpartition(")")
+        if not separator:
+            return None
+        fields = remainder.split()
+        if len(fields) <= 19:
+            return None
+        try:
+            return fields[0], int(fields[19])
+        except ValueError:
+            return None
+
+    @classmethod
+    def _pid_exists(cls, pid: Any) -> bool:
         try:
             process_id = int(pid)
         except (TypeError, ValueError):
@@ -811,12 +954,9 @@ class JobManager:
         except OSError:
             return False
 
-        stat_path = Path(f"/proc/{process_id}/stat")
-        if stat_path.exists():
-            try:
-                return stat_path.read_text().split()[2] != "Z"
-            except (IndexError, OSError):
-                pass
+        process_stat = cls._read_process_stat(process_id)
+        if process_stat is not None:
+            return process_stat[0] != "Z"
         return True
 
     def list_jobs(self, status: Optional[str] = None) -> Dict[str, Any]:

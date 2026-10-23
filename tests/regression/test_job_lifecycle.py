@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -184,7 +185,9 @@ def test_cancel_preserves_cancelled_status_and_kills_process_group(
 
     assert response["status"] == "success"
     assert metadata["owner_pid"] == os.getpid()
+    assert metadata["owner_identity"]["pid"] == os.getpid()
     assert metadata["process_group_pid"] == pids["parent"]
+    assert metadata["process_group_identity"]["pid"] == pids["parent"]
     assert process_group_exists(pids["parent"]) is False
     assert pid_exists(pids["parent"]) is False
     assert pid_exists(pids["child"]) is False
@@ -232,7 +235,9 @@ def write_running_metadata(
     *,
     job_id: str,
     owner_pid: int,
+    owner_identity: dict | None,
     process_group_pid: int,
+    process_group_identity: dict | None,
 ) -> Path:
     job_dir = jobs_dir / job_id
     job_dir.mkdir(parents=True)
@@ -248,7 +253,9 @@ def write_running_metadata(
                 "completed_at": None,
                 "error": None,
                 "owner_pid": owner_pid,
+                "owner_identity": owner_identity,
                 "process_group_pid": process_group_pid,
+                "process_group_identity": process_group_identity,
                 "cancel_requested": False,
             }
         )
@@ -277,6 +284,29 @@ def start_detached_helper(helper_script: Path, tmp_path: Path, name: str):
     return process
 
 
+def dead_owner_identity() -> tuple[int, dict]:
+    from jobs.manager import JobManager
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    identity = JobManager._process_identity(process.pid)
+    assert identity is not None
+    process.kill()
+    process.wait(timeout=5)
+    return process.pid, identity
+
+
+def terminate_detached(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=5)
+
+
 def test_restart_reconciles_dead_owner_and_terminates_surviving_group(
     tmp_path: Path,
     helper_script: Path,
@@ -284,14 +314,21 @@ def test_restart_reconciles_dead_owner_and_terminates_surviving_group(
     from jobs.manager import JobManager
 
     detached = start_detached_helper(helper_script, tmp_path, "stale")
-    dead_owner = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_owner = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    dead_owner_identity = JobManager._process_identity(dead_owner.pid)
+    assert dead_owner_identity is not None
+    dead_owner.kill()
     dead_owner.wait(timeout=5)
     jobs_dir = tmp_path / "jobs"
     metadata_path = write_running_metadata(
         jobs_dir,
         job_id="abcdef12",
         owner_pid=dead_owner.pid,
+        owner_identity=dead_owner_identity,
         process_group_pid=detached.pid,
+        process_group_identity=JobManager._process_identity(detached.pid),
     )
 
     JobManager(
@@ -320,7 +357,9 @@ def test_restart_leaves_job_owned_by_live_process_untouched(
         jobs_dir,
         job_id="abcdef13",
         owner_pid=os.getpid(),
+        owner_identity=JobManager._process_identity(os.getpid()),
         process_group_pid=detached.pid,
+        process_group_identity=JobManager._process_identity(detached.pid),
     )
 
     try:
@@ -334,11 +373,237 @@ def test_restart_leaves_job_owned_by_live_process_untouched(
         metadata = json.loads(metadata_path.read_text())
         assert metadata["status"] == "running"
     finally:
-        try:
-            os.killpg(detached.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        terminate_detached(detached)
+
+
+def test_reconciliation_does_not_trust_reused_owner_pid(
+    tmp_path: Path,
+    helper_script: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    detached = start_detached_helper(helper_script, tmp_path, "reused-owner")
+    live_owner_identity = JobManager._process_identity(os.getpid())
+    assert live_owner_identity is not None
+    reused_owner_identity = dict(live_owner_identity)
+    reused_owner_identity["start_time_ticks"] += 1
+    jobs_dir = tmp_path / "jobs"
+    write_running_metadata(
+        jobs_dir,
+        job_id="abcdef14",
+        owner_pid=os.getpid(),
+        owner_identity=reused_owner_identity,
+        process_group_pid=detached.pid,
+        process_group_identity=JobManager._process_identity(detached.pid),
+    )
+
+    try:
+        JobManager(
+            jobs_dir,
+            termination_grace_seconds=0.2,
+            termination_kill_wait_seconds=2.0,
+        )
+
         detached.wait(timeout=5)
+        assert process_group_exists(detached.pid) is False
+        metadata = json.loads(
+            (jobs_dir / "abcdef14" / "metadata.json").read_text()
+        )
+        assert metadata["status"] == "failed"
+        assert "interrupt" in metadata["error"].lower()
+    finally:
+        terminate_detached(detached)
+
+
+def test_reconciliation_never_signals_unverified_process_group(
+    tmp_path: Path,
+    helper_script: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    detached = start_detached_helper(helper_script, tmp_path, "pgid-reuse")
+    owner_pid, owner_identity = dead_owner_identity()
+    process_group_identity = JobManager._process_identity(detached.pid)
+    assert process_group_identity is not None
+    mismatched_identity = dict(process_group_identity)
+    mismatched_identity["start_time_ticks"] += 1
+    jobs_dir = tmp_path / "jobs"
+    metadata_path = write_running_metadata(
+        jobs_dir,
+        job_id="abcdef15",
+        owner_pid=owner_pid,
+        owner_identity=owner_identity,
+        process_group_pid=detached.pid,
+        process_group_identity=mismatched_identity,
+    )
+
+    try:
+        JobManager(
+            jobs_dir,
+            termination_grace_seconds=0.2,
+            termination_kill_wait_seconds=2.0,
+        )
+
+        assert process_group_exists(detached.pid) is True
+        assert detached.poll() is None
+        metadata = json.loads(metadata_path.read_text())
+        assert metadata["status"] == "failed"
+        assert "identity" in metadata["error"].lower()
+        assert "not signaled" in metadata["error"].lower()
+    finally:
+        terminate_detached(detached)
+
+
+def test_cancel_before_worker_spawn_finishes_cancelled(
+    tmp_path: Path,
+    helper_script: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    class GatedJobManager(JobManager):
+        def __init__(self, *args, **kwargs):
+            self.begin_entered = threading.Event()
+            self.allow_begin = threading.Event()
+            super().__init__(*args, **kwargs)
+
+        def _begin_job(self, job_id: str) -> bool:
+            self.begin_entered.set()
+            if not self.allow_begin.wait(timeout=5):
+                raise TimeoutError("test did not release job startup")
+            return super()._begin_job(job_id)
+
+    manager = GatedJobManager(
+        tmp_path / "jobs",
+        termination_grace_seconds=0.2,
+        termination_kill_wait_seconds=2.0,
+    )
+    job_id, pid_file = submit_helper(
+        manager,
+        helper_script,
+        tmp_path,
+        name="pre-spawn-cancel",
+    )
+    assert manager.begin_entered.wait(timeout=5)
+    cancel_result = {}
+
+    cancel_thread = threading.Thread(
+        target=lambda: cancel_result.update(manager.cancel_job(job_id))
+    )
+    cancel_thread.start()
+    try:
+        wait_until(lambda: job_id in manager._cancel_requested)
+    finally:
+        manager.allow_begin.set()
+        cancel_thread.join(timeout=5)
+
+    assert not cancel_thread.is_alive()
+    assert cancel_result["status"] == "success"
+    assert pid_file.exists() is False
+    metadata = json.loads(
+        (tmp_path / "jobs" / job_id / "metadata.json").read_text()
+    )
+    assert metadata["process_group_pid"] is None
+    assert metadata["cancel_requested"] is True
+    assert metadata["status"] == "cancelled"
+    assert not manager._job_threads
+    assert not manager._running_jobs
+
+
+def test_shutdown_waits_for_inflight_submission_and_started_worker(
+    tmp_path: Path,
+    helper_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jobs.manager import JobManager
+
+    manager = JobManager(
+        tmp_path / "jobs",
+        termination_grace_seconds=0.2,
+        termination_kill_wait_seconds=2.0,
+    )
+    start_entered = threading.Event()
+    allow_start = threading.Event()
+    real_start = threading.Thread.start
+
+    def blocking_start(thread: threading.Thread) -> None:
+        target = getattr(thread, "_target", None)
+        if target is not None and getattr(target, "__name__", "") == "run_job":
+            start_entered.set()
+            if not allow_start.wait(timeout=5):
+                raise TimeoutError("test did not allow worker start")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", blocking_start)
+    submit_result = {}
+    submit_errors = []
+    shutdown_result = {}
+    shutdown_errors = []
+    shutdown_started = threading.Event()
+
+    def submit() -> None:
+        try:
+            submit_result.update(
+                manager.submit_job(
+                    str(helper_script),
+                    {
+                        "seconds": 30,
+                        "pid_file": str(tmp_path / "race.json"),
+                        "spawn_child": False,
+                        "ignore_term": False,
+                    },
+                    job_name="start-race",
+                )
+            )
+        except BaseException as exc:
+            submit_errors.append(exc)
+
+    def shutdown() -> None:
+        shutdown_started.set()
+        try:
+            shutdown_result.update(manager.shutdown())
+        except BaseException as exc:
+            shutdown_errors.append(exc)
+
+    submit_thread = threading.Thread(target=submit)
+    shutdown_thread = threading.Thread(target=shutdown)
+    submit_thread.start()
+    try:
+        assert start_entered.wait(timeout=5)
+        shutdown_thread.start()
+        assert shutdown_started.wait(timeout=5)
+        time.sleep(0.1)
+        assert shutdown_thread.is_alive()
+    finally:
+        allow_start.set()
+        submit_thread.join(timeout=5)
+        shutdown_thread.join(timeout=5)
+
+    assert not submit_thread.is_alive()
+    assert not shutdown_thread.is_alive()
+    assert submit_errors == []
+    assert shutdown_errors == []
+    assert submit_result["status"] == "submitted"
+    assert shutdown_result["status"] == "success"
+    job_id = submit_result["job_id"]
+    metadata = json.loads(
+        (tmp_path / "jobs" / job_id / "metadata.json").read_text()
+    )
+    assert metadata["status"] == "failed"
+    assert "shutdown" in metadata["error"].lower()
+    assert not manager._job_threads
+    assert not manager._running_jobs
+
+
+def test_submission_rejected_after_shutdown(tmp_path: Path) -> None:
+    from jobs.manager import JobManager
+
+    manager = JobManager(tmp_path / "jobs")
+    manager.shutdown()
+
+    response = manager.submit_job(str(tmp_path / "unused.py"), {})
+
+    assert response["status"] == "error"
+    assert "shutting down" in response["error"].lower()
 
 
 def test_shutdown_terminates_groups_and_finalizes_running_jobs(
