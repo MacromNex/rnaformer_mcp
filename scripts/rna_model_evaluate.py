@@ -26,8 +26,7 @@ import time
 
 # Essential scientific packages
 import numpy as np
-import torch
-import yaml
+import rnaformer_runtime
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -45,15 +44,12 @@ DEFAULT_CONFIG = {
 # ==============================================================================
 # Inlined Utility Functions (simplified from repo)
 # ==============================================================================
-def sequence2index_vector(seq: str) -> torch.Tensor:
+def sequence2index_vector(seq: str):
     """
     Convert RNA sequence to numerical tensor. Inlined from original use case.
     A=0, C=1, G=2, U=3, N=4 (unknown)
     """
-    seq = seq.upper().replace('T', 'U')
-    mapping = {'A': 0, 'C': 1, 'G': 2, 'U': 3, 'N': 4}
-    indices = [mapping.get(char, 4) for char in seq]
-    return torch.tensor(indices, dtype=torch.long)
+    return rnaformer_runtime.sequence2index_vector(seq)
 
 
 def create_mock_test_data(dataset_type: str) -> List[Dict]:
@@ -180,35 +176,6 @@ def format_metrics_table(results: Dict[str, Dict[str, Any]]) -> str:
         return "\n".join(lines)
 
 # ==============================================================================
-# Lazy Loading for Repo Dependencies
-# ==============================================================================
-def get_repo_models():
-    """Lazy load RNAformer models to minimize startup time."""
-    script_dir = Path(__file__).parent
-    repo_path = script_dir.parent / "repo" / "RNAformer"
-
-    if str(repo_path) not in sys.path:
-        sys.path.insert(0, str(repo_path))
-
-    try:
-        from RNAformer.utils.configuration import Config
-        from RNAformer.model.RNAformer import RiboFormer
-        return Config, RiboFormer
-    except ImportError as e:
-        raise ImportError(f"Could not import RNAformer modules: {e}. Please ensure the repo is available at {repo_path}")
-
-
-def insert_lora_layer(model, config):
-    """Insert LoRA layers if configured."""
-    try:
-        import loralib as lora
-        if hasattr(config, 'lora') and getattr(config.lora, 'enable', False):
-            print("LoRA layers enabled but insertion not implemented in this example")
-    except ImportError:
-        pass
-    return model
-
-# ==============================================================================
 # Core Function (main logic extracted from use case)
 # ==============================================================================
 def run_rna_model_evaluate(
@@ -240,9 +207,7 @@ def run_rna_model_evaluate(
     config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
 
     # Determine device
-    device = config.get('device', 'auto')
-    if device == 'auto':
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = rnaformer_runtime.resolve_device(config.get('device', 'auto'))
 
     print(f"Using device: {device}")
     print(f"Evaluating dataset(s): {input_dataset}")
@@ -269,23 +234,14 @@ def run_rna_model_evaluate(
             "To download models and configs, run: bash repo/RNAformer/download_all_models.sh"
         )
 
-    # Lazy load repo dependencies
-    Config, RiboFormer = get_repo_models()
-
-    # Load model configuration
-    with open(config_path, 'r') as f:
-        config_dict = yaml.safe_load(f)
-    model_config = Config(config_dict)
-
-    # Load model
     print("Loading model...")
-    model = RiboFormer(model_config)
-    model = insert_lora_layer(model, model_config)
-
-    state_dict = torch.load(model_path, map_location=device)
-    model.load_state_dict(state_dict)
-    model.to(device)
-    model.eval()
+    cycling_steps = config.get('cycling_steps', 6)
+    model, _, device = rnaformer_runtime.load_model(
+        config_path,
+        model_path,
+        device=device,
+        cycling_steps=cycling_steps,
+    )
 
     # Evaluation results
     all_results = {}
@@ -304,22 +260,30 @@ def run_rna_model_evaluate(
             sequence = sample['sequence']
             true_matrix = sample['structure_matrix']
 
-            # Prepare input tensors
-            sequence_tensor = sequence2index_vector(sequence).unsqueeze(0).to(device)
-            seq_len = torch.tensor([len(sequence)], dtype=torch.long).to(device)
-            pdb_sample = torch.tensor([1.0], dtype=torch.float).to(device)
-
             # Predict
-            with torch.no_grad():
-                logits, pair_mask = model(sequence_tensor, seq_len, pdb_sample,
-                                        max_cycle=config.get('cycling_steps', 6))
-                probs = torch.sigmoid(logits)
-                predictions = (probs > config.get('confidence_threshold', 0.5)).cpu().numpy()[0]
+            probabilities = rnaformer_runtime.predict_probability_matrix(
+                model,
+                sequence,
+                device,
+                cycling_steps=cycling_steps,
+            )
+            threshold = config.get('confidence_threshold', 0.5)
+            predictions = probabilities > threshold
+            pair_analysis = rnaformer_runtime.analyze_probability_matrix(
+                probabilities,
+                threshold=threshold,
+            )
 
             # Calculate metrics
             metrics = calculate_metrics(predictions.astype(int), true_matrix)
             metrics['sample_id'] = sample['id']
             metrics['sequence_length'] = len(sequence)
+            metrics['raw_total_pairs'] = pair_analysis['raw_total_pairs']
+            metrics['total_pairs'] = pair_analysis['total_pairs']
+            metrics['decode_strategy'] = pair_analysis['decode_strategy']
+            metrics['cycling_applied'] = rnaformer_runtime.applied_cycling_steps(
+                model
+            )
             sample_results.append(metrics)
 
         # Calculate overall metrics for this dataset
@@ -347,7 +311,9 @@ def run_rna_model_evaluate(
         'evaluation_time_seconds': float(evaluation_time),
         'total_datasets': len(datasets_to_eval),
         'device_used': device,
-        'model_config': config
+        'model_config': config,
+        'decode_strategy': rnaformer_runtime.DECODE_STRATEGY,
+        'cycling_applied': rnaformer_runtime.applied_cycling_steps(model),
     }
 
     # Save output if requested
@@ -363,6 +329,8 @@ def run_rna_model_evaluate(
                 'model_path': model_path,
                 'config_path': config_path,
                 'evaluation_params': config,
+                'decode_strategy': rnaformer_runtime.DECODE_STRATEGY,
+                'cycling_applied': rnaformer_runtime.applied_cycling_steps(model),
                 'timestamp': time.time()
             }
         }
@@ -378,7 +346,9 @@ def run_rna_model_evaluate(
         "metadata": {
             "datasets_evaluated": datasets_to_eval,
             "config": config,
-            "evaluation_time": evaluation_time
+            "evaluation_time": evaluation_time,
+            "decode_strategy": rnaformer_runtime.DECODE_STRATEGY,
+            "cycling_applied": rnaformer_runtime.applied_cycling_steps(model),
         }
     }
 

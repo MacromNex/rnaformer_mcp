@@ -20,50 +20,18 @@ import sys
 import json
 from pathlib import Path
 
-# Add the repo to Python path for imports
+# Add the scripts directory to Python path for the shared runtime
+scripts_path = Path(__file__).parent.parent / "scripts"
 repo_path = Path(__file__).parent.parent / "repo" / "RNAformer"
+sys.path.insert(0, str(scripts_path))
 sys.path.insert(0, str(repo_path))
 
 try:
-    import torch
-    import yaml
-    import numpy as np
-    from RNAformer.utils.configuration import Config
-    from RNAformer.model.RNAformer import RiboFormer
+    import rnaformer_runtime
 except ImportError as e:
     print(f"Error importing required modules: {e}")
     print("Please ensure the conda environment is activated and all dependencies are installed.")
     sys.exit(1)
-
-
-def sequence2index_vector(seq):
-    """
-    Convert RNA sequence to numerical tensor.
-    A=0, C=1, G=2, U=3, N=4 (unknown)
-    """
-    seq = seq.upper().replace('T', 'U')  # Convert DNA to RNA
-    mapping = {'A': 0, 'C': 1, 'G': 2, 'U': 3, 'N': 4}
-
-    indices = []
-    for char in seq:
-        indices.append(mapping.get(char, 4))  # Default to N=4 for unknown characters
-
-    return torch.tensor(indices, dtype=torch.long)
-
-
-def insert_lora_layer(model, config):
-    """Insert LoRA (Low-Rank Adaptation) layers for fine-tuning if configured."""
-    try:
-        import loralib as lora
-
-        if hasattr(config, 'lora') and getattr(config.lora, 'enable', False):
-            # This would insert LoRA layers - implementation depends on model architecture
-            print("LoRA layers enabled in config, but insertion not implemented in this example")
-
-    except ImportError:
-        print("LoRA library not available, continuing without LoRA support")
-
-    return model
 
 
 def predict_rna_structure(sequence, model_path, config_path, cycling=0, device='auto'):
@@ -82,77 +50,36 @@ def predict_rna_structure(sequence, model_path, config_path, cycling=0, device='
     """
 
     # Determine device
-    if device == 'auto':
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = rnaformer_runtime.resolve_device(device)
 
     print(f"Using device: {device}")
     print(f"Input sequence length: {len(sequence)}")
     print(f"Cycling steps: {cycling}")
 
-    # Load configuration
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"Config file not found: {config_path}")
-
-    with open(config_path, 'r') as f:
-        config_dict = yaml.safe_load(f)
-    config = Config(config_dict)
-
-    # Load model
-    model = RiboFormer(config)
-    model = insert_lora_layer(model, config)
-
-    # Load state dict
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"Model file not found: {model_path}")
 
-    state_dict = torch.load(model_path, map_location=device)
-    model.load_state_dict(state_dict)
-    model.to(device)
-    model.eval()
-
-    # Prepare input
-    sequence_tensor = sequence2index_vector(sequence).unsqueeze(0).to(device)  # Add batch dimension
-    seq_len = torch.tensor([len(sequence)], dtype=torch.long).to(device)
-    pdb_sample = torch.tensor([1.0], dtype=torch.float).to(device)  # Indicating this is experimental data
-
-    # Prediction
-    with torch.no_grad():
-        logits, pair_mask = model(sequence_tensor, seq_len, pdb_sample, max_cycle=cycling)
-
-        # Apply sigmoid to get probabilities
-        probs = torch.sigmoid(logits)
-
-        # Get predictions (threshold at 0.5)
-        predictions = (probs > 0.5).cpu().numpy()[0]  # Remove batch dimension
-        confidence_scores = probs.cpu().numpy()[0]
-
-    # Extract base pairs
-    base_pairs = []
-    confidence_pairs = []
-
-    for i in range(len(sequence)):
-        for j in range(i + 1, len(sequence)):
-            if predictions[i, j]:
-                base_pairs.append((i, j))
-                confidence_pairs.append(confidence_scores[i, j])
-
-    # Sort by confidence
-    paired_data = list(zip(base_pairs, confidence_pairs))
-    paired_data.sort(key=lambda x: x[1], reverse=True)
-
-    base_pairs_sorted = [pair[0] for pair in paired_data]
-    confidences_sorted = [pair[1] for pair in paired_data]
-
-    return {
-        'sequence': sequence,
-        'sequence_length': len(sequence),
-        'base_pairs': base_pairs_sorted,
-        'confidence_scores': confidences_sorted,
-        'cycling_steps': cycling,
-        'device': device,
+    model, config, device = rnaformer_runtime.load_model(
+        config_path,
+        model_path,
+        device=device,
+        cycling_steps=cycling,
+    )
+    results = rnaformer_runtime.predict_structure(
+        model,
+        config,
+        sequence,
+        device=device,
+        confidence_threshold=0.5,
+        cycling_steps=cycling,
+    )
+    results.update({
         'model_path': model_path,
-        'config_path': config_path
-    }
+        'config_path': config_path,
+    })
+    return results
 
 
 def format_output(results):
@@ -200,6 +127,13 @@ def save_results(results, output_file):
         'sequence_length': results['sequence_length'],
         'base_pairs': [(int(i), int(j)) for i, j in results['base_pairs']],
         'confidence_scores': [float(score) for score in results['confidence_scores']],
+        'matrix_pairs': [(int(i), int(j)) for i, j in results['matrix_pairs']],
+        'matrix_confidence_scores': [
+            float(score) for score in results['matrix_confidence_scores']
+        ],
+        'raw_total_pairs': results['raw_total_pairs'],
+        'decode_strategy': results['decode_strategy'],
+        'cycling_applied': results['cycling_applied'],
         'cycling_steps': results['cycling_steps'],
         'device': results['device'],
         'model_path': results['model_path'],

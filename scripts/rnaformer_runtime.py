@@ -1,0 +1,335 @@
+"""Shared model loading and prediction logic for RNAformer tools and examples."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+import torch
+
+
+DECODE_STRATEGY = "greedy_noncrossing"
+SEQ_VOCAB = ("A", "C", "G", "U", "N")
+SEQ_TO_INDEX = {base: index for index, base in enumerate(SEQ_VOCAB)}
+
+
+def _repo_modules():
+    repo_path = Path(__file__).resolve().parent.parent / "repo" / "RNAformer"
+    if str(repo_path) not in sys.path:
+        sys.path.insert(0, str(repo_path))
+
+    from RNAformer.model.RNAformer import RiboFormer
+    from RNAformer.utils.configuration import Config
+
+    return Config, RiboFormer
+
+
+def resolve_device(device: str) -> str:
+    """Resolve ``auto`` without changing an explicitly requested device."""
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return device
+
+
+def insert_lora_layer(model, config):
+    """Apply the official RNAformer LoRA module replacement."""
+    import loralib as lora
+
+    lora_config = {
+        "r": config.r,
+        "lora_alpha": config.lora_alpha,
+        "lora_dropout": config.lora_dropout,
+    }
+
+    with torch.no_grad():
+        for name, _module in model.named_modules():
+            if not any(
+                replace_key in name
+                for replace_key in config.replace_layer
+            ):
+                continue
+
+            parent = model.get_submodule(".".join(name.split(".")[:-1]))
+            target_name = name.split(".")[-1]
+            target = model.get_submodule(name)
+
+            if isinstance(target, torch.nn.Linear) and "qkv" in name:
+                new_module = lora.MergedLinear(
+                    target.in_features,
+                    target.out_features,
+                    bias=target.bias is not None,
+                    enable_lora=[True, True, True],
+                    **lora_config,
+                )
+                new_module.weight.copy_(target.weight)
+                if target.bias is not None:
+                    new_module.bias.copy_(target.bias)
+            elif isinstance(target, torch.nn.Linear):
+                new_module = lora.Linear(
+                    target.in_features,
+                    target.out_features,
+                    bias=target.bias is not None,
+                    **lora_config,
+                )
+                new_module.weight.copy_(target.weight)
+                if target.bias is not None:
+                    new_module.bias.copy_(target.bias)
+            elif isinstance(target, torch.nn.Conv2d):
+                kernel_size = target.kernel_size[0]
+                new_module = lora.Conv2d(
+                    target.in_channels,
+                    target.out_channels,
+                    kernel_size,
+                    padding=(kernel_size - 1) // 2,
+                    bias=target.bias is not None,
+                    **lora_config,
+                )
+                new_module.conv.weight.copy_(target.weight)
+                if target.bias is not None:
+                    new_module.conv.bias.copy_(target.bias)
+            else:
+                raise TypeError(
+                    f"Unsupported LoRA target {name}: {type(target).__name__}"
+                )
+
+            setattr(parent, target_name, new_module)
+
+    return model
+
+
+def load_model(
+    config_path: str | Path,
+    weights_path: str | Path,
+    device: str = "auto",
+    cycling_steps: int | None = None,
+):
+    """Load an official RNAformer checkpoint in fp32."""
+    resolved_device = resolve_device(device)
+    Config, RiboFormer = _repo_modules()
+    config = Config(config_file=str(config_path))
+
+    # The official fine-tuned LoRA checkpoints contain recycling weights even
+    # though their YAML declares cycling: false. The upstream CLI enables
+    # cycling before construction when a nonzero cycle count is requested.
+    if cycling_steps is not None:
+        config.RNAformer.cycling = int(cycling_steps)
+
+    model = RiboFormer(config.RNAformer)
+    if bool(getattr(config, "lora", False)):
+        model = insert_lora_layer(model, config)
+
+    state_dict = torch.load(
+        weights_path,
+        map_location=resolved_device,
+        weights_only=True,
+    )
+    model.load_state_dict(state_dict, strict=True)
+    model = model.float().to(resolved_device).eval()
+    return model, config, resolved_device
+
+
+def sequence2index_vector(sequence: str) -> torch.Tensor:
+    """Convert an RNA sequence to RNAformer vocabulary indices."""
+    normalized = sequence.upper().replace("T", "U")
+    indices = [SEQ_TO_INDEX.get(base, SEQ_TO_INDEX["N"]) for base in normalized]
+    return torch.tensor(indices, dtype=torch.long)
+
+
+def compute_probability_matrix(
+    logits: torch.Tensor,
+    pair_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Return the masked, canonical last-channel base-pair probabilities."""
+    if logits.ndim != 4:
+        raise ValueError(
+            f"Expected batched 4D logits, got shape {tuple(logits.shape)}"
+        )
+
+    pair_probabilities = torch.sigmoid(logits[0, :, :, -1].float())
+    canonical = torch.maximum(
+        pair_probabilities,
+        pair_probabilities.transpose(0, 1),
+    )
+
+    if pair_mask.ndim > 2:
+        if pair_mask.shape[0] != 1:
+            raise ValueError(
+                f"Expected one pair mask, got shape {tuple(pair_mask.shape)}"
+            )
+        pair_mask = pair_mask[0]
+    if pair_mask.shape != canonical.shape:
+        raise ValueError(
+            "Pair mask shape "
+            f"{tuple(pair_mask.shape)} does not match probabilities "
+            f"{tuple(canonical.shape)}"
+        )
+
+    canonical = canonical.masked_fill(pair_mask.to(dtype=torch.bool), 0.0)
+    canonical.fill_diagonal_(0.0)
+    return canonical
+
+
+def predict_probability_matrix(
+    model,
+    sequence: str,
+    device: str,
+    cycling_steps: int | None = None,
+) -> np.ndarray:
+    """Run RNAformer and return canonical base-pair probabilities."""
+    src_seq = sequence2index_vector(sequence).unsqueeze(0).to(device)
+    src_len = torch.tensor([len(sequence)], dtype=torch.long, device=device)
+    pdb_sample = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+    max_cycle = (
+        int(cycling_steps)
+        if cycling_steps is not None
+        else int(getattr(model, "cycle_steps", 0) or 0)
+    )
+
+    with torch.no_grad():
+        logits, pair_mask = model(
+            src_seq,
+            src_len,
+            pdb_sample,
+            max_cycle=max_cycle,
+        )
+        probabilities = compute_probability_matrix(logits, pair_mask)
+    return probabilities.detach().cpu().numpy()
+
+
+def extract_matrix_pairs(
+    probabilities: torch.Tensor | np.ndarray,
+    threshold: float = 0.5,
+) -> tuple[list[tuple[int, int]], list[float]]:
+    """Extract canonical pairs from the full probability matrix."""
+    if torch.is_tensor(probabilities):
+        probabilities = probabilities.detach().cpu().numpy()
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    if probabilities.ndim != 2 or probabilities.shape[0] != probabilities.shape[1]:
+        raise ValueError(
+            "Expected a square probability matrix, got "
+            f"shape {probabilities.shape}"
+        )
+
+    canonical = np.maximum(probabilities, probabilities.T)
+    pair_confidences = []
+    for i in range(canonical.shape[0]):
+        for j in range(i + 1, canonical.shape[1]):
+            confidence = float(canonical[i, j])
+            if confidence > threshold:
+                pair_confidences.append(((i, j), confidence))
+
+    pair_confidences.sort(key=lambda item: (-item[1], item[0]))
+    return (
+        [pair for pair, _ in pair_confidences],
+        [confidence for _, confidence in pair_confidences],
+    )
+
+
+def _pairs_cross(
+    first: tuple[int, int],
+    second: tuple[int, int],
+) -> bool:
+    i, j = first
+    k, length = second
+    return (i < k < j < length) or (k < i < length < j)
+
+
+def decode_noncrossing_pairs(
+    pairs: Sequence[tuple[int, int]],
+    confidence_scores: Sequence[float],
+) -> tuple[list[tuple[int, int]], list[float]]:
+    """Greedily decode a legal structure from canonical pair candidates."""
+    if len(pairs) != len(confidence_scores):
+        raise ValueError("pairs and confidence_scores must have equal length")
+
+    ranked = sorted(
+        zip(pairs, confidence_scores),
+        key=lambda item: (-float(item[1]), item[0]),
+    )
+    decoded_pairs = []
+    decoded_scores = []
+    used_bases = set()
+
+    for pair, score in ranked:
+        i, j = pair
+        if i >= j:
+            raise ValueError(f"Expected canonical pair, got {pair}")
+        if i in used_bases or j in used_bases:
+            continue
+        if any(_pairs_cross(pair, accepted) for accepted in decoded_pairs):
+            continue
+
+        decoded_pairs.append(pair)
+        decoded_scores.append(float(score))
+        used_bases.update(pair)
+
+    return decoded_pairs, decoded_scores
+
+
+def analyze_probability_matrix(
+    probabilities: torch.Tensor | np.ndarray,
+    threshold: float = 0.5,
+) -> dict:
+    """Build the canonical-pair and decoded-structure result fields."""
+    matrix_pairs, matrix_confidence_scores = extract_matrix_pairs(
+        probabilities,
+        threshold=threshold,
+    )
+    base_pairs, confidence_scores = decode_noncrossing_pairs(
+        matrix_pairs,
+        matrix_confidence_scores,
+    )
+    return {
+        "base_pairs": base_pairs,
+        "confidence_scores": confidence_scores,
+        "matrix_pairs": matrix_pairs,
+        "matrix_confidence_scores": matrix_confidence_scores,
+        "raw_total_pairs": len(matrix_pairs),
+        "total_pairs": len(base_pairs),
+        "decode_strategy": DECODE_STRATEGY,
+    }
+
+
+def applied_cycling_steps(model) -> int:
+    """Return the cycle count that the model will actually apply."""
+    if not getattr(model, "cycling", False):
+        return 0
+    return int(getattr(model, "cycle_steps", 0))
+
+
+def predict_structure(
+    model,
+    config,
+    sequence: str,
+    device: str,
+    confidence_threshold: float = 0.5,
+    cycling_steps: int | None = None,
+) -> dict:
+    """Predict and decode a legal RNA secondary structure."""
+    probabilities = predict_probability_matrix(
+        model,
+        sequence,
+        device,
+        cycling_steps=cycling_steps,
+    )
+    result = {
+        "sequence": sequence,
+        "sequence_length": len(sequence),
+        "cycling_steps": (
+            int(cycling_steps)
+            if cycling_steps is not None
+            else applied_cycling_steps(model)
+        ),
+        "cycling_applied": applied_cycling_steps(model),
+        "device": device,
+        "threshold": float(confidence_threshold),
+    }
+    result.update(
+        analyze_probability_matrix(
+            probabilities,
+            threshold=confidence_threshold,
+        )
+    )
+    return result
