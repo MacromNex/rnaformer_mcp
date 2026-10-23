@@ -44,10 +44,55 @@ DEFAULT_CONFIG = {
     "auto_convert_dna": True,
     "default_sequence": "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACCA"
 }
+NESTED_CONFIG_SECTIONS = {"model", "processing", "input", "output"}
 
 # ==============================================================================
 # Inlined Utility Functions (simplified from repo)
 # ==============================================================================
+def normalize_prediction_config(
+    config: Optional[Dict[str, Any]] = None,
+    **overrides: Any,
+) -> Dict[str, Any]:
+    """Normalize documented nested config sections to flat runtime keys."""
+    normalized = dict(DEFAULT_CONFIG)
+    provided = dict(config or {})
+
+    model_config = provided.get("model")
+    if isinstance(model_config, dict):
+        for source_key, runtime_key in {
+            "path": "model_path",
+            "config_path": "config_path",
+            "device": "device",
+        }.items():
+            if source_key in model_config:
+                normalized[runtime_key] = model_config[source_key]
+
+    processing_config = provided.get("processing")
+    if isinstance(processing_config, dict):
+        for source_key, runtime_key in {
+            "cycling_steps": "cycling_steps",
+            "confidence_threshold": "confidence_threshold",
+        }.items():
+            if source_key in processing_config:
+                normalized[runtime_key] = processing_config[source_key]
+
+    input_config = provided.get("input")
+    if isinstance(input_config, dict):
+        for source_key, runtime_key in {
+            "default_sequence": "default_sequence",
+            "auto_convert_dna": "auto_convert_dna",
+        }.items():
+            if source_key in input_config:
+                normalized[runtime_key] = input_config[source_key]
+
+    for key, value in provided.items():
+        if key in NESTED_CONFIG_SECTIONS or key.startswith("_"):
+            continue
+        normalized[key] = value
+    normalized.update(overrides)
+    return normalized
+
+
 def sequence2index_vector(seq: str):
     """
     Convert RNA sequence to numerical tensor. Inlined from original use case.
@@ -116,7 +161,7 @@ def run_rna_structure_predict(
     output_path = resolve_output_path(output_file) if output_file else None
 
     # Setup
-    config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
+    config = normalize_prediction_config(config, **kwargs)
 
     # Validate runtime parameters before touching model artifacts.
     device = rnaformer_runtime.resolve_device(config.get('device', 'auto'))

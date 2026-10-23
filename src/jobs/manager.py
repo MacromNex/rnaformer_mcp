@@ -40,6 +40,23 @@ ACTIVE_JOB_STATUSES = {
 }
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort directory fsync so metadata renames are durable."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        descriptor = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
 class JobStatus(Enum):
     PENDING = "pending"
     RUNNING = "running"
@@ -214,10 +231,12 @@ class JobManager:
                     if self._is_cancel_requested(job_id):
                         terminated, error = self._terminate_process_group(
                             process,
+                            job_id=job_id,
                         )
                         if not terminated:
                             self._record_cancel_failure(job_id, error)
                     process.wait()
+                    self._unregister_reaped_process(job_id, process)
                     publish_error = None
                     try:
                         self._publish_job_output(job_id, process.returncode)
@@ -236,7 +255,7 @@ class JobManager:
                 self._finalize_job(job_id, None, error=str(e))
             finally:
                 if process is not None and process.poll() is None:
-                    self._terminate_process_group(process)
+                    self._terminate_process_group(process, job_id=job_id)
                 self._cleanup_worker(job_id)
                 self._cleanup_staging(job_id)
 
@@ -332,9 +351,19 @@ class JobManager:
                 self._save_metadata(job_id, metadata)
             except Exception:
                 self._running_jobs.pop(job_id, None)
-                self._terminate_process_group(process)
+                self._terminate_process_handle(process)
                 raise
             return process
+
+    def _unregister_reaped_process(
+        self,
+        job_id: str,
+        process: subprocess.Popen,
+    ) -> None:
+        """Remove a reaped process before publishing its terminal result."""
+        with self._state_lock:
+            if self._running_jobs.get(job_id) is process:
+                self._running_jobs.pop(job_id, None)
 
     @staticmethod
     def _safe_output_stem(value: str) -> str:
@@ -542,7 +571,10 @@ class JobManager:
                     )
 
         if process is not None:
-            terminated, termination_error = self._terminate_process_group(process)
+            terminated, termination_error = self._terminate_process_group(
+                process,
+                job_id=job_id,
+            )
             if not terminated:
                 self._record_cancel_failure(job_id, termination_error)
                 return {
@@ -592,7 +624,10 @@ class JobManager:
         terminated_job_ids: list[str] = []
         errors: Dict[str, str] = {}
         for job_id, process in running_jobs:
-            terminated, error = self._terminate_process_group(process)
+            terminated, error = self._terminate_process_group(
+                process,
+                job_id=job_id,
+            )
             if terminated:
                 terminated_job_ids.append(job_id)
             else:
@@ -609,7 +644,10 @@ class JobManager:
                 continue
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if thread.is_alive():
-                errors[job_id] = "job worker did not stop during shutdown"
+                errors.setdefault(
+                    job_id,
+                    "job worker did not stop during shutdown",
+                )
 
         with self._state_lock:
             for job_id, _ in threads:
@@ -759,6 +797,9 @@ class JobManager:
         self,
         process: subprocess.Popen,
         process_group_pid: Optional[int] = None,
+        *,
+        job_id: Optional[str] = None,
+        expected_identity: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, Optional[str]]:
         """Terminate a process group with SIGTERM, then SIGKILL on timeout."""
         group_pid = process_group_pid
@@ -770,14 +811,43 @@ class JobManager:
                 group_pid = int(group_pid)
             except (TypeError, ValueError):
                 return False, f"Invalid process group PID: {group_pid!r}"
-            return self._terminate_posix_group(group_pid, process)
+            if expected_identity is None and job_id is not None:
+                expected_identity = self._persisted_process_group_identity(
+                    job_id,
+                    group_pid,
+                )
+            return self._terminate_posix_group(
+                group_pid,
+                process,
+                expected_identity=expected_identity,
+            )
 
         return self._terminate_process_handle(process)
+
+    def _persisted_process_group_identity(
+        self,
+        job_id: str,
+        process_group_pid: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the persisted identity only when it belongs to this group."""
+        try:
+            metadata = self._load_metadata(job_id) or {}
+        except Exception:
+            return None
+        try:
+            persisted_pid = int(metadata.get("process_group_pid"))
+        except (TypeError, ValueError):
+            return None
+        if persisted_pid != process_group_pid:
+            return None
+        return self._normalize_identity(metadata.get("process_group_identity"))
 
     def _terminate_posix_group(
         self,
         process_group_pid: int,
         process: Optional[subprocess.Popen],
+        *,
+        expected_identity: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, Optional[str]]:
         if process_group_pid <= 1:
             return False, f"Refusing to signal process group {process_group_pid}"
@@ -785,6 +855,18 @@ class JobManager:
             return False, (
                 f"Refusing to signal the manager's own process group "
                 f"{process_group_pid}"
+            )
+
+        verification = self._process_group_signal_status(
+            process_group_pid,
+            expected_identity,
+        )
+        if verification == "gone":
+            return True, None
+        if verification != "verified":
+            return False, (
+                f"process group {process_group_pid} identity could not be "
+                "verified; process group not signaled"
             )
 
         try:
@@ -800,6 +882,18 @@ class JobManager:
             self.termination_grace_seconds,
         ):
             return True, None
+
+        verification = self._process_group_signal_status(
+            process_group_pid,
+            expected_identity,
+        )
+        if verification == "gone":
+            return True, None
+        if verification != "verified":
+            return False, (
+                f"process group {process_group_pid} identity could not be "
+                "verified before SIGKILL; process group not signaled"
+            )
 
         try:
             os.killpg(process_group_pid, signal.SIGKILL)
@@ -817,6 +911,31 @@ class JobManager:
         return False, (
             f"process group {process_group_pid} did not exit after SIGKILL"
         )
+
+    def _process_group_signal_status(
+        self,
+        process_group_pid: int,
+        expected_identity: Optional[Dict[str, Any]],
+    ) -> str:
+        """Classify a group as gone, original, or unsafe to signal."""
+        if not self._process_group_exists(process_group_pid):
+            return "gone"
+        normalized_expected = self._normalize_identity(expected_identity)
+        if normalized_expected is None:
+            return "unverified"
+
+        status = self._identity_status(
+            process_group_pid,
+            normalized_expected,
+        )
+        if status == "matched":
+            return "verified"
+        if status == "unverified":
+            # A group can outlive its reaped leader. The group ID cannot be
+            # reused while members remain, so this is the original group.
+            if self._process_identity(process_group_pid) is None:
+                return "verified"
+        return "unverified"
 
     def _wait_for_group_exit(
         self,
@@ -956,6 +1075,9 @@ class JobManager:
                                     self._terminate_posix_group(
                                         group_pid,
                                         None,
+                                        expected_identity=metadata.get(
+                                            "process_group_identity"
+                                        ),
                                     )
                                 )
                     else:
@@ -1160,18 +1282,41 @@ class JobManager:
     @staticmethod
     def _read_metadata_file(meta_file: Path) -> Optional[Dict]:
         """Read metadata from an already confined file path."""
-        if meta_file.exists():
+        try:
             with open(meta_file) as f:
                 metadata = json.load(f)
                 return metadata if isinstance(metadata, dict) else None
-        return None
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            return None
 
     @staticmethod
     def _write_metadata_file(meta_file: Path, metadata: Dict):
         """Write metadata to an already confined file path."""
         meta_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(meta_file, 'w') as f:
-            json.dump(metadata, f, indent=2)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=meta_file.parent,
+                prefix=f".{meta_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                json.dump(metadata, temporary, indent=2)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, meta_file)
+            temporary_path = None
+            _fsync_directory(meta_file.parent)
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 # Global job manager instance
 job_manager = JobManager()

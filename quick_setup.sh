@@ -123,8 +123,38 @@ select_environment_manager() {
     fi
 }
 
+is_conda_manager() {
+    case "$1" in
+        conda|mamba) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+existing_environment_manager() {
+    local requested="$1"
+
+    if [[ -d "${ENV_DIR}/conda-meta" ]]; then
+        if is_conda_manager "${requested}"; then
+            printf '%s\n' "${requested}"
+        elif [[ "${requested}" == "auto" ]]; then
+            if command -v mamba >/dev/null 2>&1; then
+                printf 'mamba\n'
+            elif command -v conda >/dev/null 2>&1; then
+                printf 'conda\n'
+            else
+                fail "The existing environment is a conda prefix, but neither conda nor mamba is available."
+            fi
+        else
+            fail "Existing environment is a conda prefix but manager '${requested}' was requested."
+        fi
+    else
+        printf '%s\n' "${requested}"
+    fi
+}
+
 create_environment() {
     local manager="$1"
+    local -a pip_check
 
     case "${manager}" in
         uv)
@@ -155,27 +185,52 @@ create_environment() {
     if [[ ! -x "${ENV_DIR}/bin/python" ]]; then
         fail "The ${manager} environment did not create ${ENV_DIR}/bin/python."
     fi
-    if ! "${ENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1; then
+    if is_conda_manager "${manager}"; then
+        pip_check=("${manager}" run -p "${ENV_DIR}" python -m pip --version)
+    else
+        pip_check=("${ENV_DIR}/bin/python" -m pip --version)
+    fi
+    if ! "${pip_check[@]}" >/dev/null 2>&1; then
         fail "The ${manager} environment does not contain a working pip."
     fi
 }
 
 install_requirements() {
-    "${ENV_DIR}/bin/python" -m pip install --disable-pip-version-check \
-        --requirement "${REQUIREMENTS_FILE}"
+    local manager="$1"
+
+    if is_conda_manager "${manager}"; then
+        "${manager}" run -p "${ENV_DIR}" python -m pip install \
+            --disable-pip-version-check --requirement "${REQUIREMENTS_FILE}"
+    else
+        "${ENV_DIR}/bin/python" -m pip install --disable-pip-version-check \
+            --requirement "${REQUIREMENTS_FILE}"
+    fi
 }
 
 smoke_environment() {
+    local manager="$1"
+
     (
         set -euo pipefail
-        # shellcheck disable=SC1091
-        source "${ENV_DIR}/bin/activate" &&
-        command -v python >/dev/null &&
-        python --version &&
-        pip --version &&
-        fastmcp --help >/dev/null &&
-        python -m pip check &&
-        PYTHONPATH="${REPO_DIR}:${ROOT_DIR}/src:${ROOT_DIR}/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+        if is_conda_manager "${manager}"; then
+            require_command "${manager}" || exit 1
+            run() {
+                "${manager}" run -p "${ENV_DIR}" "$@"
+            }
+        else
+            # shellcheck disable=SC1091
+            source "${ENV_DIR}/bin/activate" || exit 1
+            run() {
+                "$@"
+            }
+            command -v python >/dev/null || exit 1
+        fi
+        run python --version || exit 1
+        run pip --version || exit 1
+        run fastmcp --help >/dev/null || exit 1
+        run python -m pip check || exit 1
+        run env \
+            "PYTHONPATH=${REPO_DIR}:${ROOT_DIR}/src:${ROOT_DIR}/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
             python -c '
 import sys
 
@@ -200,8 +255,18 @@ import server
 assert (3, 10) <= sys.version_info[:2] < (3, 12)
 assert RiboFormer is not None
 assert server.mcp is not None
-'
+' || exit 1
     )
+}
+
+print_activation_hint() {
+    local manager="$1"
+
+    if is_conda_manager "${manager}"; then
+        printf 'Activate with: conda activate %s\n' "${ENV_DIR}"
+    else
+        printf 'Activate with: source %s/bin/activate\n' "${ENV_DIR}"
+    fi
 }
 
 make_backup_path() {
@@ -259,10 +324,12 @@ main() {
     printf 'Setting up RNAformer MCP inference environment\n'
     ensure_upstream
 
+    local manager=""
+    manager="$(existing_environment_manager "${ENV_MANAGER}")"
     if [[ -e "${ENV_DIR}" || -L "${ENV_DIR}" ]]; then
-        if smoke_environment; then
+        if smoke_environment "${manager}"; then
             printf 'Reusing validated existing environment at %s\n' "${ENV_DIR}"
-            printf 'Activate with: source %s/bin/activate\n' "${ENV_DIR}"
+            print_activation_hint "${manager}"
             return 0
         fi
         printf 'Existing environment failed validation; replacing it transactionally.\n'
@@ -274,19 +341,20 @@ main() {
     fi
 
     check_base_python
-    local manager
-    manager="$(select_environment_manager "${ENV_MANAGER}")"
+    if [[ -z "${manager}" || "${manager}" == "auto" ]]; then
+        manager="$(select_environment_manager "${ENV_MANAGER}")"
+    fi
     printf 'Creating environment with %s at %s\n' "${manager}" "${ENV_DIR}"
     create_environment "${manager}"
-    install_requirements
-    smoke_environment
+    install_requirements "${manager}"
+    smoke_environment "${manager}"
 
     TRANSACTION_ACTIVE=0
     if [[ -n "${BACKUP_DIR}" ]]; then
         printf 'Previous environment backup: %s\n' "${BACKUP_DIR}"
     fi
     printf 'Setup complete: %s/bin/python\n' "${ENV_DIR}"
-    printf 'Activate with: source %s/bin/activate\n' "${ENV_DIR}"
+    print_activation_hint "${manager}"
 }
 
 main "$@"

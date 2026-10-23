@@ -49,6 +49,14 @@ DEFAULT_CONFIG = {
     "retry_attempts": 3,
     "retry_delay": 0.5,
 }
+NESTED_CONFIG_SECTIONS = {
+    "directories",
+    "download",
+    "models",
+    "datasets",
+    "samples",
+    "output",
+}
 
 # Authoritative official artifacts. Sizes and hashes are pinned so cached files
 # are never trusted based on existence alone.
@@ -121,6 +129,44 @@ DATASETS_INFO = {
 # ==============================================================================
 # Inlined Utility Functions (simplified from original)
 # ==============================================================================
+def normalize_manager_config(
+    config: Optional[Dict[str, Any]] = None,
+    **overrides: Any,
+) -> Dict[str, Any]:
+    """Normalize documented nested config sections to flat runtime keys."""
+    normalized = dict(DEFAULT_CONFIG)
+    provided = dict(config or {})
+
+    directories = provided.get("directories")
+    if isinstance(directories, dict):
+        for source_key, runtime_key in {
+            "base_dir": "base_dir",
+            "models_dir": "models_dir",
+            "data_dir": "data_dir",
+        }.items():
+            if source_key in directories:
+                normalized[runtime_key] = directories[source_key]
+
+    download = provided.get("download")
+    if isinstance(download, dict):
+        for source_key, runtime_key in {
+            "base_url": "base_url",
+            "timeout": "timeout",
+            "verify_integrity": "verify_integrity",
+            "retry_attempts": "retry_attempts",
+            "retry_delay": "retry_delay",
+        }.items():
+            if source_key in download:
+                normalized[runtime_key] = download[source_key]
+
+    for key, value in provided.items():
+        if key in NESTED_CONFIG_SECTIONS or key.startswith("_"):
+            continue
+        normalized[key] = value
+    normalized.update(overrides)
+    return normalized
+
+
 class DownloadProgressBar:
     """Simple progress bar for downloads (inlined from tqdm usage)."""
 
@@ -557,7 +603,7 @@ def run_rna_model_manager(
     output_path = resolve_output_path(output_file) if output_file else None
 
     # Setup
-    config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
+    config = normalize_manager_config(config, **kwargs)
 
     print(f"Action: {action}")
     if model_name:

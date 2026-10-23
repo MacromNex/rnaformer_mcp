@@ -4,6 +4,7 @@ Provides both synchronous and asynchronous (submit) APIs for all tools.
 """
 
 from fastmcp import FastMCP
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Optional, List
 import sys
@@ -168,12 +169,14 @@ def manage_rna_models(
     from rna_model_manager import run_rna_model_manager
 
     try:
-        result = run_rna_model_manager(
-            action=action,
-            model_name=model_name,
-            dataset_name=dataset_name,
-            output_file=output_file
-        )
+        # stdout is the MCP transport stream; manager progress goes to stderr.
+        with redirect_stdout(sys.stderr):
+            result = run_rna_model_manager(
+                action=action,
+                model_name=model_name,
+                dataset_name=dataset_name,
+                output_file=output_file
+            )
         return {"status": "success", **result}
     except ValueError as e:
         return {"status": "error", "error": f"Invalid parameter: {e}"}

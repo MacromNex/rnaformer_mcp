@@ -202,7 +202,8 @@ Each model includes:
 
 **Supported Nucleotides**: A, C, G, U, N (unknown)
 **Input Format**: Plain text RNA sequences
-**Length Limits**: Up to 512 nucleotides (configurable)
+**Length Limits**: Model-specific: 500 nucleotides for intra-family/inter-family,
+490 for BPRNA, and 200 for biophysical (500/490/200)
 **Validation**: Automatic sequence validation and DNA->RNA conversion (T->U)
 
 ## Output Formats
@@ -244,7 +245,8 @@ Each model includes:
 ## Performance Characteristics
 
 ### UC-001 (RNA Prediction)
-- **Input Size**: 1-512 nucleotides
+- **Input Size**: 1-500 nucleotides for intra-family/inter-family, 1-490 for
+  BPRNA, and 1-200 for biophysical (500/490/200)
 - **Processing Time**: 1-10 seconds (depending on sequence length and cycling)
 - **Memory Usage**: ~2GB GPU memory for typical sequences
 - **Throughput**: 1 sequence per call

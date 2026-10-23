@@ -167,14 +167,14 @@ submit_batch_rna_prediction with sequences ["GCCCGCAU", "GGGCACGC", "CGCCAGGA"]
 ```
 1. Submit batch job:
    submit_batch_rna_prediction with sequences ["SEQ1", "SEQ2", "SEQ3"] and job_name "batch_prediction"
-   → Returns: {"job_id": "batch789", "status": "submitted"}
+   → Returns: {"job_id": "feedface", "status": "submitted"}
 
 2. Monitor progress:
-   get_job_status with job_id "batch789"
+   get_job_status with job_id "feedface"
    → Track completion status
 
 3. Get results:
-   get_job_result with job_id "batch789"
+   get_job_result with job_id "feedface"
    → Returns batch results for all sequences
 ```
 

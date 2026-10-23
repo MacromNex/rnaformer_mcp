@@ -81,7 +81,7 @@ def run_setup(
 
 
 def write_executable(path: Path, source: str) -> None:
-    path.write_text(textwrap.dedent(source))
+    path.write_text(textwrap.dedent(source).lstrip("\n"))
     path.chmod(0o755)
 
 
@@ -91,6 +91,7 @@ def write_fake_environment(
     fastmcp_ok: bool = True,
     pip_install_ok: bool = True,
     pip_install_log: Path | None = None,
+    create_activate: bool = True,
 ) -> None:
     bin_dir = path / "bin"
     bin_dir.mkdir(parents=True)
@@ -143,17 +144,18 @@ def write_fake_environment(
         echo "Usage: fastmcp"
         """,
     )
-    (bin_dir / "activate").write_text(
-        textwrap.dedent(
-            """
-            _RNAFORMER_TEST_ENV="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-            export VIRTUAL_ENV="${_RNAFORMER_TEST_ENV}"
-            export PATH="${_RNAFORMER_TEST_ENV}/bin:${PATH}"
-            hash -r
-            unset _RNAFORMER_TEST_ENV
-            """
+    if create_activate:
+        (bin_dir / "activate").write_text(
+            textwrap.dedent(
+                """
+                _RNAFORMER_TEST_ENV="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+                export VIRTUAL_ENV="${_RNAFORMER_TEST_ENV}"
+                export PATH="${_RNAFORMER_TEST_ENV}/bin:${PATH}"
+                hash -r
+                unset _RNAFORMER_TEST_ENV
+                """
+            )
         )
-    )
 
 
 def write_fake_venv_python(path: Path, template: Path, invocation_log: Path) -> None:
@@ -175,6 +177,53 @@ def write_fake_venv_python(path: Path, template: Path, invocation_log: Path) -> 
             exit 0
         fi
         exit 0
+        """,
+    )
+
+
+def write_fake_manager_environment(
+    path: Path,
+    *,
+    manager_name: str,
+    template: Path,
+    invocation_log: Path,
+) -> None:
+    write_executable(
+        path / manager_name,
+        f"""
+        #!{sys.executable}
+        import os
+        import shutil
+        import sys
+        from pathlib import Path
+
+        with Path({str(invocation_log)!r}).open("a") as log:
+            log.write(" ".join(sys.argv[1:]) + "\\n")
+
+        command = sys.argv[1]
+        if command == "create":
+            prefix = Path(sys.argv[sys.argv.index("--prefix") + 1])
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "conda-meta").mkdir()
+            for source in Path({str(template)!r}).joinpath("bin").iterdir():
+                destination = prefix / "bin" / source.name
+                shutil.copy2(source, destination)
+                destination.chmod(0o755)
+            raise SystemExit(0)
+
+        if command == "run":
+            arguments = sys.argv[2:]
+            if arguments[0] not in {"-p", "--prefix"}:
+                raise SystemExit("missing run prefix")
+            prefix = Path(arguments[1])
+            arguments = arguments[2:]
+            environment = os.environ.copy()
+            environment["PATH"] = (
+                str(prefix / "bin") + os.pathsep + environment["PATH"]
+            )
+            os.execvpe(arguments[0], arguments, environment)
+
+        raise SystemExit(f"unexpected {manager_name} command: {{command}}")
         """,
     )
 
@@ -466,6 +515,59 @@ def test_ready_environment_is_reused_without_mutation(
     assert not pip_install_log.exists()
     assert (target / "bin" / "python").is_file()
     assert list(tmp_path.glob(".env.tmp.*")) == []
+
+
+@pytest.mark.parametrize("manager_name", ["conda", "mamba"])
+def test_conda_prefixes_use_manager_run_without_bin_activate(
+    manager_name: str,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "env"
+    template = tmp_path / "conda-template"
+    write_fake_environment(template, create_activate=False)
+    invocation_log = tmp_path / "manager-invocations.log"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    write_fake_manager_environment(
+        fake_bin,
+        manager_name=manager_name,
+        template=template,
+        invocation_log=invocation_log,
+    )
+    base_python = tmp_path / "python3"
+    write_executable(base_python, "#!/usr/bin/env bash\nexit 0\n")
+
+    fresh = run_setup(
+        tmp_path,
+        base_python=base_python,
+        env_manager=manager_name,
+        env_dir=target,
+        extra_path=fake_bin,
+    )
+
+    assert fresh.returncode == 0, f"{fresh.stdout}\n{fresh.stderr}"
+    assert (target / "conda-meta").is_dir()
+    assert (target / "bin" / "python").is_file()
+    assert (target / "bin" / "activate").exists() is False
+    assert "conda activate" in fresh.stdout
+    calls = invocation_log.read_text().splitlines()
+    assert any(call.startswith("create ") for call in calls)
+    assert sum(call.startswith("run -p ") for call in calls) >= 2
+    assert all("bin/activate" not in call for call in calls)
+
+    reused = run_setup(
+        tmp_path,
+        base_python=base_python,
+        env_manager=manager_name,
+        env_dir=target,
+        extra_path=fake_bin,
+    )
+
+    assert reused.returncode == 0, f"{reused.stdout}\n{reused.stderr}"
+    assert "Reusing validated existing environment" in reused.stdout
+    reused_calls = invocation_log.read_text().splitlines()
+    assert sum(call.startswith("run -p ") for call in reused_calls) >= 4
+    assert sum(call.startswith("create ") for call in reused_calls) == 1
 
 
 def test_real_activated_environment_exposes_python_pip_and_fastmcp() -> None:

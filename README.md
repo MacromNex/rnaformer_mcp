@@ -23,8 +23,11 @@ The script selects `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
 automatically and clones RNAformer at pinned upstream commit
 `196e7dea01e5446cfbcb9e9b594cd10a8b537372`. A new environment is created
 directly at its final absolute path, so venv shebangs and `activate` remain
-valid. Installation is followed by an activated-shell smoke test covering
-`python`, `pip --version`, `fastmcp --help`, `pip check`, and MCP server import.
+valid. Installation is followed by a smoke test covering `python`,
+`pip --version`, `fastmcp --help`, `pip check`, and MCP server import. venv-style
+environments use their activated shell; conda/mamba prefixes use
+`conda run -p <prefix>` or `mamba run -p <prefix>` without sourcing
+`<prefix>/bin/activate`.
 
 An existing environment is reused only if that complete smoke test passes; it
 is never modified in place. Otherwise the old environment is moved to a
@@ -120,6 +123,9 @@ cd examples
 
 # Expected output: Error message explaining model files need to be downloaded
 ```
+
+The example delegates to `scripts/rna_model_evaluate.py`, which evaluates the
+official `test_sets.plk` fixture. It does not generate synthetic ground truth.
 
 ### Example 3: Model Management
 ```bash
@@ -238,10 +244,12 @@ Use predict_rna_structure with sequence "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGC
 ```
 
 **Long-Running Evaluation:**
+Job IDs are 8 lowercase hexadecimal characters.
+
 ```
 1. Submit: submit_model_evaluation with dataset "all"
-2. Check: get_job_status with job_id "abc123"
-3. Result: get_job_result with job_id "abc123"
+2. Check: get_job_status with job_id "abc12345"
+3. Result: get_job_result with job_id "abc12345"
 ```
 
 **Model Management:**
@@ -319,8 +327,8 @@ selectors within that fixture, not separate download names.
 # Quick synthetic dataset test
 ./env/bin/python examples/use_case_2_model_evaluation.py --eval_synthetic
 
-# Save detailed results
-./env/bin/python examples/use_case_2_model_evaluation.py --save_predictions --output evaluation.json
+# Save results (per-sample metrics are included)
+./env/bin/python examples/use_case_2_model_evaluation.py --output evaluation.json
 ```
 
 ### Model Management
@@ -343,7 +351,7 @@ selectors within that fixture, not separate download names.
 ### Prediction Performance
 - **Small sequences** (<50 nt): <1 second
 - **Medium sequences** (50-200 nt): 1-5 seconds
-- **Large sequences** (200-512 nt): 5-15 seconds
+- **Large sequences** (200-500 nt): 5-15 seconds
 - **Batch evaluation**: 30-300 seconds (depends on dataset size)
 
 ### Hardware Requirements
@@ -476,7 +484,9 @@ The installation process includes automatic verification of:
 
 ### Known Limitations
 1. **Flash Attention**: Requires Ampere/Ada/Hopper GPUs (A100, RTX 3090+)
-2. **Sequence Length**: Maximum 512 nucleotides
+2. **Sequence Length**: Model-specific maximums are 500 nucleotides for
+   intra-family/inter-family models, 490 for BPRNA, and 200 for biophysical
+   (500/490/200)
 3. **Model Size**: Large models require significant GPU memory
 4. **Half Precision**: Upstream fp16 can overflow on T4 hardware; this profile
    deliberately runs fp32

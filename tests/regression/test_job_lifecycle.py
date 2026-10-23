@@ -14,6 +14,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -228,6 +229,107 @@ def test_cancel_escalates_to_sigkill_after_grace_period(
     assert elapsed < 3.0
     assert process_group_exists(pids["parent"]) is False
     assert manager.get_job_status(job_id)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("operation", ["cancel", "shutdown"])
+def test_cancel_and_shutdown_refuse_reused_process_group_identity(
+    operation: str,
+    tmp_path: Path,
+    helper_script: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    manager = JobManager(
+        tmp_path / "jobs",
+        termination_grace_seconds=0.2,
+        termination_kill_wait_seconds=1.0,
+    )
+    job_id, pid_file = submit_helper(
+        manager,
+        helper_script,
+        tmp_path,
+        name=f"identity-{operation}",
+    )
+    pids = read_pids(pid_file)
+    metadata_path = tmp_path / "jobs" / job_id / "metadata.json"
+    wait_until(
+        lambda: (
+            json.loads(metadata_path.read_text()).get("process_group_identity")
+            is not None
+        )
+    )
+    metadata = json.loads(metadata_path.read_text())
+    metadata["process_group_identity"]["start_time_ticks"] += 1
+    metadata_path.write_text(json.dumps(metadata))
+    job_process = manager._running_jobs[job_id]
+
+    try:
+        if operation == "cancel":
+            response = manager.cancel_job(job_id)
+            assert response["status"] == "error"
+            assert "identity" in response["error"].lower()
+        else:
+            response = manager.shutdown()
+            assert response["status"] == "error"
+            assert "identity" in " ".join(response["errors"].values()).lower()
+
+        assert process_group_exists(pids["parent"]) is True
+        assert job_process.poll() is None
+    finally:
+        try:
+            os.killpg(pids["parent"], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        job_process.wait(timeout=5)
+        wait_until(lambda: not manager._job_threads)
+
+
+def test_sigkill_rechecks_process_group_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jobs.manager import JobManager
+    import jobs.manager as manager_module
+
+    manager = JobManager(tmp_path / "jobs")
+    identity = {
+        "boot_id": "test-boot",
+        "pid": 424242,
+        "start_time_ticks": 10,
+    }
+    statuses = iter(["matched", "mismatched"])
+    signals = []
+    process = SimpleNamespace(pid=424242, poll=lambda: None)
+    monkeypatch.setattr(
+        manager,
+        "_identity_status",
+        lambda *args, **kwargs: next(statuses),
+    )
+    monkeypatch.setattr(
+        manager,
+        "_wait_for_group_exit",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        manager,
+        "_process_group_exists",
+        lambda pid: True,
+    )
+    monkeypatch.setattr(
+        manager_module.os,
+        "killpg",
+        lambda pid, sent_signal: signals.append((pid, sent_signal)),
+    )
+
+    terminated, error = manager._terminate_posix_group(
+        424242,
+        process,
+        expected_identity=identity,
+    )
+
+    assert terminated is False
+    assert "identity" in error.lower()
+    assert signals == [(424242, signal.SIGTERM)]
 
 
 def write_running_metadata(
@@ -507,6 +609,114 @@ def test_cancel_before_worker_spawn_finishes_cancelled(
     assert metadata["status"] == "cancelled"
     assert not manager._job_threads
     assert not manager._running_jobs
+
+
+def test_reaped_process_is_unregistered_before_output_publication(
+    tmp_path: Path,
+    helper_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jobs.manager import JobManager
+
+    manager = JobManager(tmp_path / "jobs")
+    publication_started = threading.Event()
+    allow_publication = threading.Event()
+
+    def block_publication(job_id: str, returncode: int | None) -> None:
+        publication_started.set()
+        if not allow_publication.wait(timeout=5):
+            raise TimeoutError("test did not release output publication")
+
+    monkeypatch.setattr(manager, "_publish_job_output", block_publication)
+    submitted = manager.submit_job(
+        str(helper_script),
+        {
+            "seconds": 0,
+            "pid_file": str(tmp_path / "reaped.json"),
+            "spawn_child": False,
+            "ignore_term": False,
+        },
+        job_name="reaped-before-publication",
+    )
+    job_id = submitted["job_id"]
+
+    try:
+        assert publication_started.wait(timeout=5)
+        assert job_id not in manager._running_jobs
+    finally:
+        allow_publication.set()
+        wait_until(lambda: not manager._job_threads)
+
+
+def test_metadata_writes_never_expose_partial_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jobs.manager import JobManager
+    import jobs.manager as manager_module
+
+    manager = JobManager(tmp_path / "jobs")
+    job_dir = manager.jobs_dir / "abcdef12"
+    job_dir.mkdir()
+    metadata_path = job_dir / "metadata.json"
+    manager._write_metadata_file(metadata_path, {"status": "old"})
+    original_dump = manager_module.json.dump
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    fsync_calls = []
+
+    def slow_dump(data, stream, **kwargs) -> None:
+        stream.write('{"status":')
+        stream.flush()
+        write_started.set()
+        if not allow_write.wait(timeout=5):
+            raise TimeoutError("test did not release metadata write")
+        stream.seek(0)
+        stream.truncate()
+        original_dump(data, stream, **kwargs)
+
+    monkeypatch.setattr(manager_module.json, "dump", slow_dump)
+    real_fsync = manager_module.os.fsync
+    monkeypatch.setattr(
+        manager_module.os,
+        "fsync",
+        lambda descriptor: (
+            fsync_calls.append(descriptor),
+            real_fsync(descriptor),
+        )[1],
+    )
+    writer = threading.Thread(
+        target=manager._save_metadata,
+        args=("abcdef12", {"status": "new"}),
+    )
+    writer.start()
+
+    try:
+        assert write_started.wait(timeout=5)
+        metadata = manager._read_metadata_file(metadata_path)
+        assert metadata == {"status": "old"}
+    finally:
+        allow_write.set()
+        writer.join(timeout=5)
+
+    assert not writer.is_alive()
+    assert manager._read_metadata_file(metadata_path) == {"status": "new"}
+    assert fsync_calls
+    assert list(job_dir.glob(".metadata.json.*.tmp")) == []
+
+
+def test_metadata_reader_tolerates_partial_json(tmp_path: Path) -> None:
+    from jobs.manager import JobManager
+
+    manager = JobManager(tmp_path / "jobs")
+    job_dir = manager.jobs_dir / "abcdef12"
+    job_dir.mkdir()
+    (job_dir / "metadata.json").write_text('{"status":')
+
+    response = manager.get_job_status("abcdef12")
+
+    assert response["status"] == "error"
+    assert "not found" in response["error"].lower()
 
 
 def test_shutdown_waits_for_inflight_submission_and_started_worker(

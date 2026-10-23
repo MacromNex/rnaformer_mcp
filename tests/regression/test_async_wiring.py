@@ -50,11 +50,7 @@ def wait_for_terminal(manager, job_id: str, timeout: float = 10.0) -> dict:
     deadline = time.monotonic() + timeout
     last_status = None
     while time.monotonic() < deadline:
-        try:
-            last_status = manager.get_job_status(job_id)
-        except json.JSONDecodeError:
-            time.sleep(0.02)
-            continue
+        last_status = manager.get_job_status(job_id)
         if last_status.get("status") in {"completed", "failed", "cancelled"}:
             return last_status
         time.sleep(0.02)

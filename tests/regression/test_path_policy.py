@@ -488,11 +488,7 @@ def test_internal_job_output_path_is_trusted(
     job_id = submitted["job_id"]
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        try:
-            status = manager.get_job_status(job_id)
-        except json.JSONDecodeError:
-            time.sleep(0.02)
-            continue
+        status = manager.get_job_status(job_id)
         if status["status"] in {"completed", "failed", "cancelled"}:
             break
         time.sleep(0.02)

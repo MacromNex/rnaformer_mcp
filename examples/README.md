@@ -45,7 +45,9 @@ python use_case_1_rna_prediction.py \
 ### 2. Model Evaluation on Test Datasets
 **Script**: `use_case_2_model_evaluation.py`
 
-Evaluate RNAformer models on benchmark datasets and compute comprehensive metrics.
+Evaluate RNAformer models on the official benchmark fixture and compute
+comprehensive metrics. This example delegates to the production evaluator in
+`../scripts/rna_model_evaluate.py`; it does not fabricate ground truth.
 
 **Example Usage**:
 ```bash
@@ -58,12 +60,13 @@ python use_case_2_model_evaluation.py \
 python use_case_2_model_evaluation.py --eval_synthetic  # Synthetic test set only
 python use_case_2_model_evaluation.py --eval_bprna     # BPRNA test set only
 
-# Save detailed results
-python use_case_2_model_evaluation.py --save_predictions --output evaluation_results.json
+# Save results (per-sample metrics are included)
+python use_case_2_model_evaluation.py --output evaluation_results.json
 ```
 
 **Features**:
 - Multiple evaluation selectors (PDB, synthetic, BPRNA)
+- Official `test_sets.plk` targets and provenance
 - Comprehensive metrics (F1, MCC, precision, recall, solved rate)
 - Per-sample and aggregate statistics
 - Confusion matrix analysis
