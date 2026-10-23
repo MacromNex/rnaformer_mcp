@@ -4,13 +4,13 @@ Script: rna_model_evaluate.py
 Description: Evaluate RNAformer models on test datasets
 
 Original Use Case: examples/use_case_2_model_evaluation.py
-Dependencies Removed: Inlined utility functions, simplified test data loading
+Dependencies Removed: Inlined utility functions and official fixture loading
 
 Usage:
     python scripts/rna_model_evaluate.py --input <dataset_type> --output <output_file>
 
 Example:
-    python scripts/rna_model_evaluate.py --input synthetic --output results/evaluation.json
+    python scripts/rna_model_evaluate.py --input pdb_ts1 --output results/evaluation.json
 """
 
 # ==============================================================================
@@ -32,6 +32,9 @@ if str(_SRC_DIR) not in sys.path:
 
 from path_policy import resolve_output_path
 import numpy as np
+import pandas as pd
+
+import rna_model_manager
 import rnaformer_runtime
 
 # ==============================================================================
@@ -40,13 +43,26 @@ import rnaformer_runtime
 DEFAULT_CONFIG = {
     "model_path": "examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth",
     "config_path": "examples/models/RNAformer_32M_config_intra_family_finetuned.yml",
+    "data_dir": "examples/data",
     "device": "auto",
     "batch_size": 1,
     "cycling_steps": 6,
     "confidence_threshold": 0.5,
     "auto_convert_dna": True,
-    "datasets": ["synthetic", "bprna", "pdb_ts1", "pdb_ts2", "pdb_ts3"]
+    "datasets": ["pdb_ts1", "pdb_ts2", "pdb_ts3", "pdb_ts_hard"],
 }
+
+DATASET_SELECTORS = {
+    "synthetic": "synthetic_test",
+    "bprna": "bprna_ts0",
+    "pdb_ts1": "pdb_ts1",
+    "pdb_ts2": "pdb_ts2",
+    "pdb_ts3": "pdb_ts3",
+    "pdb_ts_hard": "pdb_ts_hard",
+}
+ALL_DATASETS = ["pdb_ts1", "pdb_ts2", "pdb_ts3", "pdb_ts_hard"]
+TEST_SETS_FILENAME = "test_sets.plk"
+OFFICIAL_FIELDS = ("sequence", "pos1id", "pos2id", "is_pdb")
 
 # ==============================================================================
 # Inlined Utility Functions (simplified from repo)
@@ -59,89 +75,284 @@ def sequence2index_vector(seq: str):
     return rnaformer_runtime.sequence2index_vector(seq)
 
 
-def create_mock_test_data(dataset_type: str) -> List[Dict]:
+def calculate_metrics(
+    predicted_matrix: np.ndarray,
+    true_matrix: np.ndarray,
+) -> Dict[str, Union[int, float]]:
     """
-    Create mock test data for demonstration.
-    In production, this would load actual test datasets.
+    Calculate full-matrix binary metrics for one RNA structure prediction.
     """
-    example_sequences = [
-        "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACCA",
-        "GGGCACGCGGCCAGAUCCCCCGCGCGCGGGCUCUGGGGCCAACACCCUGUCCCGGGCCA",
-        "CGCCAGGAUAAGCCUGGCGCGGUCCGCGGCGCCGUUGACUUGUGUGUGUUGGGGCAGA",
-        "AAGCGGGAGGCGGCGGGCGGGGAGGGGCGGGGAGGCGGCGGGCGGGGAGGGC",
-        "UGAGAGCCUAGAGCGCGGGCGCGGGCGCGGUCGGGUUCGGGCGCGGGCGCGCUCUGGCGCGGGCGCGGGCG"
-    ]
+    predicted = np.asarray(predicted_matrix, dtype=bool)
+    target = np.asarray(true_matrix, dtype=bool)
+    if predicted.shape != target.shape:
+        raise ValueError(
+            "Predicted and target matrix shapes differ: "
+            f"{predicted.shape} != {target.shape}"
+        )
+    if predicted.ndim != 2 or predicted.shape[0] != predicted.shape[1]:
+        raise ValueError(
+            f"Expected square matrices, got shape {predicted.shape}"
+        )
 
-    test_data = []
-    for i, seq in enumerate(example_sequences):
-        # Create mock ground truth structure matrix
-        # In reality, this would be loaded from actual datasets
-        length = len(seq)
-        structure_matrix = np.zeros((length, length), dtype=int)
-
-        # Add some mock base pairs (for demonstration)
-        if dataset_type == 'synthetic':
-            # Add a few mock base pairs
-            if length > 10:
-                structure_matrix[0, length-1] = 1  # First and last
-                structure_matrix[1, length-2] = 1  # Second and second-to-last
-        elif dataset_type == 'bprna':
-            # Different pattern for BPRNA
-            if length > 20:
-                structure_matrix[5, length-6] = 1
-                structure_matrix[10, length-11] = 1
-
-        test_data.append({
-            'id': f'{dataset_type}_{i}',
-            'sequence': seq,
-            'structure_matrix': structure_matrix,
-            'length': length,
-            'dataset': dataset_type
-        })
-
-    return test_data
+    tp = int(np.sum(predicted & target))
+    tn = int(np.sum(~predicted & ~target))
+    fp = int(np.sum(predicted & ~target))
+    fn = int(np.sum(~predicted & target))
+    metrics = _metrics_from_counts(tp, tn, fp, fn)
+    metrics["solved"] = int(np.array_equal(predicted, target))
+    return metrics
 
 
-def calculate_metrics(predicted_matrix: np.ndarray, true_matrix: np.ndarray) -> Dict[str, float]:
-    """
-    Calculate evaluation metrics between predicted and true structure matrices.
-    Inlined and simplified from RNAformer evaluation utilities.
-    """
-    # Flatten matrices for metric calculation
-    pred_flat = predicted_matrix.flatten()
-    true_flat = true_matrix.flatten()
+def _metrics_from_counts(
+    tp: int,
+    tn: int,
+    fp: int,
+    fn: int,
+) -> Dict[str, Union[int, float]]:
+    """Derive binary metrics from a full-matrix confusion count."""
+    total = tp + tn + fp + fn
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1_score = (
+        2 * precision * recall / (precision + recall)
+        if precision + recall
+        else 0.0
+    )
+    denominator = np.sqrt(
+        (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
+    )
+    mcc = (
+        (tp * tn - fp * fn) / denominator
+        if denominator > 0
+        else 0.0
+    )
+    accuracy = (tp + tn) / total if total else 0.0
+    return {
+        "tp": tp,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "true_positives": tp,
+        "true_negatives": tn,
+        "false_positives": fp,
+        "false_negatives": fn,
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1_score": float(f1_score),
+        "f1": float(f1_score),
+        "mcc": float(mcc),
+    }
 
-    # Binary classification metrics
-    true_positives = np.sum((pred_flat == 1) & (true_flat == 1))
-    false_positives = np.sum((pred_flat == 1) & (true_flat == 0))
-    false_negatives = np.sum((pred_flat == 0) & (true_flat == 1))
-    true_negatives = np.sum((pred_flat == 0) & (true_flat == 0))
 
-    # Calculate metrics
-    precision = true_positives / (true_positives + false_positives) if (true_positives + false_positives) > 0 else 0.0
-    recall = true_positives / (true_positives + false_negatives) if (true_positives + false_negatives) > 0 else 0.0
-    f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
+def resolve_evaluation_datasets(input_dataset: str) -> List[str]:
+    """Return official selectors for a public evaluation dataset choice."""
+    if input_dataset == "all":
+        return list(ALL_DATASETS)
+    if input_dataset not in DATASET_SELECTORS:
+        choices = ", ".join(sorted([*DATASET_SELECTORS, "all"]))
+        raise ValueError(
+            f"Unknown evaluation dataset {input_dataset!r}; expected {choices}."
+        )
+    return [DATASET_SELECTORS[input_dataset]]
 
-    # Matthews correlation coefficient
-    denominator = np.sqrt((true_positives + false_positives) * (true_positives + false_negatives) *
-                         (true_negatives + false_positives) * (true_negatives + false_negatives))
-    mcc = ((true_positives * true_negatives) - (false_positives * false_negatives)) / denominator if denominator > 0 else 0.0
 
-    # Solved rate (simplified version)
-    total_true_pairs = np.sum(true_flat)
-    solved_rate = f1_score if total_true_pairs > 0 else 0.0
+def validate_test_sets_fixture(fixture_path: Union[str, Path]) -> Dict[str, Any]:
+    """Validate the pinned official fixture before any pickle deserialization."""
+    fixture_path = Path(fixture_path).expanduser().resolve()
+    if not fixture_path.is_file():
+        raise FileNotFoundError(
+            f"Official test fixture not found: {fixture_path}. "
+            "Download it with: python scripts/rna_model_manager.py "
+            "--action download --dataset test_sets"
+        )
+
+    dataset_info = rna_model_manager.DATASETS_INFO["test_sets"]
+    expected_size = int(dataset_info["size_bytes"])
+    expected_sha256 = str(dataset_info["sha256"])
+    valid, actual_size, actual_sha256 = rna_model_manager.validate_file(
+        fixture_path,
+        expected_size,
+        expected_sha256,
+    )
+    if not valid:
+        raise ValueError(
+            f"Invalid test_sets.plk fixture at {fixture_path}: "
+            f"expected {expected_size} bytes and SHA-256 {expected_sha256}; "
+            f"got {actual_size} bytes and SHA-256 {actual_sha256}."
+        )
 
     return {
-        'precision': float(precision),
-        'recall': float(recall),
-        'f1_score': float(f1_score),
-        'mcc': float(mcc),
-        'solved_rate': float(solved_rate),
-        'true_positives': int(true_positives),
-        'false_positives': int(false_positives),
-        'false_negatives': int(false_negatives),
-        'true_negatives': int(true_negatives)
+        "source_file": str(fixture_path),
+        "size_bytes": actual_size,
+        "sha256": actual_sha256,
     }
+
+
+def load_official_test_sets(
+    data_dir: Union[str, Path],
+) -> Tuple[Dict[str, pd.DataFrame], Dict[str, Any]]:
+    """Validate and load the official consolidated test-set pickle."""
+    fixture_path = Path(data_dir).expanduser() / TEST_SETS_FILENAME
+    fixture_metadata = validate_test_sets_fixture(fixture_path)
+    test_sets = pd.read_pickle(fixture_metadata["source_file"])
+    if not isinstance(test_sets, dict):
+        raise ValueError(
+            f"Official test_sets.plk must contain a dataset mapping, "
+            f"got {type(test_sets).__name__}."
+        )
+
+    return test_sets, fixture_metadata
+
+
+def _sequence_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return "".join(str(base) for base in value)
+    raise ValueError(
+        f"Official sequence must be text or a character sequence, "
+        f"got {type(value).__name__}."
+    )
+
+
+def _sample_id(row: pd.Series, row_index: Any) -> str:
+    for key in ("Id", "id", "pk"):
+        value = row.get(key)
+        if value is not None and not pd.isna(value):
+            return str(value)
+    return str(row_index)
+
+
+def build_target_matrix(
+    sequence_length: int,
+    pos1id: Any,
+    pos2id: Any,
+) -> np.ndarray:
+    """Build the official symmetric pair matrix from position lists."""
+    target = np.zeros((sequence_length, sequence_length), dtype=np.int8)
+    positions_1 = list(pos1id)
+    positions_2 = list(pos2id)
+    if len(positions_1) != len(positions_2):
+        raise ValueError(
+            "Official pos1id and pos2id must have equal lengths; "
+            f"got {len(positions_1)} and {len(positions_2)}."
+        )
+
+    for first, second in zip(positions_1, positions_2):
+        try:
+            first_index = int(first)
+            second_index = int(second)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid official pair positions: {(first, second)!r}."
+            ) from exc
+        if not (
+            0 <= first_index < sequence_length
+            and 0 <= second_index < sequence_length
+        ):
+            raise ValueError(
+                f"Official pair positions {(first_index, second_index)} "
+                f"fall outside sequence length {sequence_length}."
+            )
+        target[first_index, second_index] = 1
+        target[second_index, first_index] = 1
+    return target
+
+
+def load_evaluation_samples(
+    selector: str,
+    test_sets: Dict[str, pd.DataFrame],
+    model_config: Any,
+    *,
+    source_file: str,
+    auto_convert_dna: bool = True,
+) -> List[Dict[str, Any]]:
+    """Convert one official fixture subset into validated evaluation samples."""
+    if selector not in test_sets:
+        raise ValueError(
+            f"Official test_sets.plk is missing dataset {selector!r}."
+        )
+    frame = test_sets[selector]
+    if not isinstance(frame, pd.DataFrame):
+        raise ValueError(
+            f"Official test_sets.plk dataset {selector!r} is not a DataFrame."
+        )
+    missing_fields = [field for field in OFFICIAL_FIELDS if field not in frame]
+    if missing_fields:
+        raise ValueError(
+            f"Official dataset {selector} is missing field(s): "
+            f"{', '.join(missing_fields)}."
+        )
+
+    samples = []
+    for row_index, row in frame.iterrows():
+        sequence = rnaformer_runtime.validate_sequence(
+            _sequence_text(row["sequence"]),
+            model_config,
+            auto_convert_dna=auto_convert_dna,
+        )
+        sample_id = _sample_id(row, row_index)
+        samples.append(
+            {
+                "sample_id": sample_id,
+                "sequence": sequence,
+                "structure_matrix": build_target_matrix(
+                    len(sequence),
+                    row["pos1id"],
+                    row["pos2id"],
+                ),
+                "length": len(sequence),
+                "is_pdb": bool(row["is_pdb"]),
+                "dataset": selector,
+                "source_file": source_file,
+            }
+        )
+    return samples
+
+
+def aggregate_metrics(
+    sample_results: List[Dict[str, Any]],
+) -> Dict[str, Union[int, float]]:
+    """Average per-sample metrics and compute the exact-solved rate."""
+    totals = {
+        key: sum(int(result[key]) for result in sample_results)
+        for key in ("tp", "tn", "fp", "fn")
+    }
+    sample_count = len(sample_results)
+    solved_count = sum(
+        int(result.get("solved", 0)) for result in sample_results
+    )
+    overall = _metrics_from_counts(**totals)
+    for metric_name in (
+        "accuracy",
+        "precision",
+        "recall",
+        "f1_score",
+        "f1",
+        "mcc",
+    ):
+        overall[metric_name] = float(
+            np.mean(
+                [float(result[metric_name]) for result in sample_results]
+            )
+            if sample_results
+            else 0.0
+        )
+    overall.update(
+        {
+            "total_tp": totals["tp"],
+            "total_tn": totals["tn"],
+            "total_fp": totals["fp"],
+            "total_fn": totals["fn"],
+            "solved_count": solved_count,
+            "solved_rate": (
+                solved_count / sample_count if sample_count else 0.0
+            ),
+            "total_samples": sample_count,
+        }
+    )
+    return overall
 
 
 def format_metrics_table(results: Dict[str, Dict[str, Any]]) -> str:
@@ -195,7 +406,8 @@ def run_rna_model_evaluate(
     Evaluate RNAformer model on test datasets.
 
     Args:
-        input_dataset: Dataset type to evaluate ('synthetic', 'bprna', 'all')
+        input_dataset: Dataset to evaluate ('synthetic', 'bprna', 'pdb_ts1',
+            'pdb_ts2', 'pdb_ts3', 'pdb_ts_hard', or 'all')
         output_file: Path to save output (optional)
         config: Configuration dict (uses DEFAULT_CONFIG if not provided)
         **kwargs: Override specific config parameters
@@ -207,8 +419,9 @@ def run_rna_model_evaluate(
             - metadata: Execution metadata
 
     Example:
-        >>> result = run_rna_model_evaluate("synthetic", "evaluation.json")
-        >>> print(result['result']['synthetic']['overall_metrics']['f1_score'])
+        >>> result = run_rna_model_evaluate("pdb_ts1", "evaluation.json")
+        >>> print(result['result']['dataset_results']['pdb_ts1']
+        ...       ['overall_metrics']['f1_score'])
     """
     output_path = resolve_output_path(output_file) if output_file else None
 
@@ -229,11 +442,8 @@ def run_rna_model_evaluate(
     print(f"Using device: {device}")
     print(f"Evaluating dataset(s): {input_dataset}")
 
-    # Determine which datasets to evaluate
-    if input_dataset == 'all':
-        datasets_to_eval = config['datasets']
-    else:
-        datasets_to_eval = [input_dataset]
+    # Resolve public names to selectors inside the official fixture.
+    selectors_to_eval = resolve_evaluation_datasets(input_dataset)
 
     model_path = config['model_path']
     config_path = config['config_path']
@@ -245,17 +455,17 @@ def run_rna_model_evaluate(
         )
 
     model_config = rnaformer_runtime.load_model_config(config_path)
-    test_data_by_dataset = {}
-    for dataset_name in datasets_to_eval:
-        test_data = create_mock_test_data(dataset_name)
-        for sample in test_data:
-            sample['sequence'] = rnaformer_runtime.validate_sequence(
-                sample['sequence'],
-                model_config,
-                auto_convert_dna=bool(config.get('auto_convert_dna', True)),
-            )
-            sample['length'] = len(sample['sequence'])
-        test_data_by_dataset[dataset_name] = test_data
+    test_sets, fixture_metadata = load_official_test_sets(config["data_dir"])
+    test_data_by_dataset = {
+        selector: load_evaluation_samples(
+            selector,
+            test_sets,
+            model_config,
+            source_file=fixture_metadata["source_file"],
+            auto_convert_dna=bool(config.get("auto_convert_dna", True)),
+        )
+        for selector in selectors_to_eval
+    }
 
     if not os.path.exists(model_path):
         raise FileNotFoundError(
@@ -276,10 +486,10 @@ def run_rna_model_evaluate(
     all_results = {}
     start_time = time.time()
 
-    for dataset_name in datasets_to_eval:
-        print(f"\nEvaluating on {dataset_name} dataset...")
+    for selector in selectors_to_eval:
+        print(f"\nEvaluating on {selector} dataset...")
 
-        test_data = test_data_by_dataset[dataset_name]
+        test_data = test_data_by_dataset[selector]
         print(f"Loaded {len(test_data)} test samples")
 
         # Evaluate each sample
@@ -294,7 +504,9 @@ def run_rna_model_evaluate(
                 sequence,
                 device,
                 cycling_steps=cycling_steps,
+                is_pdb=sample["is_pdb"],
             )
+            probabilities = np.asarray(probabilities)
             predictions = probabilities > threshold
             pair_analysis = rnaformer_runtime.analyze_probability_matrix(
                 probabilities,
@@ -302,9 +514,13 @@ def run_rna_model_evaluate(
             )
 
             # Calculate metrics
-            metrics = calculate_metrics(predictions.astype(int), true_matrix)
-            metrics['sample_id'] = sample['id']
+            metrics = calculate_metrics(predictions, true_matrix)
+            metrics['sample_id'] = sample["sample_id"]
+            metrics['dataset'] = selector
+            metrics['source_file'] = fixture_metadata["source_file"]
+            metrics['sequence'] = sequence
             metrics['sequence_length'] = len(sequence)
+            metrics['is_pdb'] = sample["is_pdb"]
             metrics['raw_total_pairs'] = pair_analysis['raw_total_pairs']
             metrics['total_pairs'] = pair_analysis['total_pairs']
             metrics['decode_strategy'] = pair_analysis['decode_strategy']
@@ -313,22 +529,19 @@ def run_rna_model_evaluate(
             )
             sample_results.append(metrics)
 
-        # Calculate overall metrics for this dataset
-        if sample_results:
-            # Average metrics across samples
-            overall_metrics = {}
-            metric_names = ['precision', 'recall', 'f1_score', 'mcc', 'solved_rate']
-            for metric in metric_names:
-                values = [r[metric] for r in sample_results]
-                overall_metrics[metric] = float(np.mean(values))
-
-            all_results[dataset_name] = {
-                'overall_metrics': overall_metrics,
-                'sample_count': len(sample_results),
-                'sample_results': sample_results
-            }
-        else:
-            all_results[dataset_name] = {'error': 'No test samples found'}
+        overall_metrics = aggregate_metrics(sample_results)
+        all_results[selector] = {
+            "dataset": selector,
+            "requested_dataset": input_dataset,
+            "source_file": fixture_metadata["source_file"],
+            "fixture_size_bytes": fixture_metadata["size_bytes"],
+            "fixture_sha256": fixture_metadata["sha256"],
+            "overall_metrics": overall_metrics,
+            "sample_count": len(test_data),
+            "processed_samples": len(sample_results),
+            "sample_ids": [sample["sample_id"] for sample in test_data],
+            "sample_results": sample_results,
+        }
 
     evaluation_time = time.time() - start_time
 
@@ -336,7 +549,12 @@ def run_rna_model_evaluate(
     result = {
         'dataset_results': all_results,
         'evaluation_time_seconds': float(evaluation_time),
-        'total_datasets': len(datasets_to_eval),
+        'total_datasets': len(selectors_to_eval),
+        'requested_dataset': input_dataset,
+        'datasets_evaluated': selectors_to_eval,
+        'source_file': fixture_metadata["source_file"],
+        'fixture_size_bytes': fixture_metadata["size_bytes"],
+        'fixture_sha256': fixture_metadata["sha256"],
         'device_used': device,
         'model_config': config,
         'decode_strategy': rnaformer_runtime.DECODE_STRATEGY,
@@ -353,6 +571,9 @@ def run_rna_model_evaluate(
             'metadata': {
                 'model_path': model_path,
                 'config_path': config_path,
+                'source_file': fixture_metadata["source_file"],
+                'fixture_size_bytes': fixture_metadata["size_bytes"],
+                'fixture_sha256': fixture_metadata["sha256"],
                 'evaluation_params': config,
                 'decode_strategy': rnaformer_runtime.DECODE_STRATEGY,
                 'cycling_applied': rnaformer_runtime.applied_cycling_steps(model),
@@ -369,7 +590,11 @@ def run_rna_model_evaluate(
         "result": result,
         "output_file": str(output_path) if output_path else None,
         "metadata": {
-            "datasets_evaluated": datasets_to_eval,
+            "requested_dataset": input_dataset,
+            "datasets_evaluated": selectors_to_eval,
+            "source_file": fixture_metadata["source_file"],
+            "fixture_size_bytes": fixture_metadata["size_bytes"],
+            "fixture_sha256": fixture_metadata["sha256"],
             "config": config,
             "evaluation_time": evaluation_time,
             "decode_strategy": rnaformer_runtime.DECODE_STRATEGY,
@@ -390,7 +615,7 @@ def main():
     parser.add_argument(
         '--input', '-i',
         required=True,
-        choices=['synthetic', 'bprna', 'pdb_ts1', 'pdb_ts2', 'pdb_ts3', 'all'],
+        choices=[*DATASET_SELECTORS, 'all'],
         help='Dataset to evaluate on'
     )
     parser.add_argument(
@@ -408,6 +633,10 @@ def main():
     parser.add_argument(
         '--config_path',
         help='Path to model config (.yml file)'
+    )
+    parser.add_argument(
+        '--data_dir',
+        help='Directory containing the validated official test_sets.plk'
     )
     parser.add_argument(
         '--cycling',
@@ -445,6 +674,8 @@ def main():
             cli_overrides['model_path'] = args.model_path
         if args.config_path is not None:
             cli_overrides['config_path'] = args.config_path
+        if args.data_dir is not None:
+            cli_overrides['data_dir'] = args.data_dir
         if args.cycling is not None:
             cli_overrides['cycling_steps'] = args.cycling
         if args.device is not None:

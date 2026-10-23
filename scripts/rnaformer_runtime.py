@@ -281,11 +281,13 @@ def predict_probability_matrix(
     sequence: str,
     device: str,
     cycling_steps: int | None = None,
+    is_pdb: bool | None = None,
 ) -> np.ndarray:
     """Run RNAformer and return canonical base-pair probabilities."""
     src_seq = sequence2index_vector(sequence).unsqueeze(0).to(device)
     src_len = torch.tensor([len(sequence)], dtype=torch.long, device=device)
-    pdb_sample = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+    pdb_value = 1.0 if is_pdb is None else float(bool(is_pdb))
+    pdb_sample = torch.tensor([[pdb_value]], dtype=torch.float32, device=device)
     if cycling_steps is None:
         max_cycle = applied_cycling_steps(model)
     else:

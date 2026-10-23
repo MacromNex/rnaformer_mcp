@@ -203,7 +203,9 @@ def submit_model_evaluation(
     Use get_job_status() to monitor progress and get_job_result() to retrieve results.
 
     Args:
-        dataset: Dataset to evaluate ('synthetic', 'bprna', 'pdb_ts1', 'pdb_ts2', 'pdb_ts3', 'all')
+        dataset: Dataset to evaluate ('synthetic', 'bprna', 'pdb_ts1',
+            'pdb_ts2', 'pdb_ts3', 'pdb_ts_hard', or 'all', where 'all'
+            means the four PDB test sets)
         output_dir: Directory to save outputs
         cycling_steps: Number of recycling steps (default: 6)
         confidence_threshold: Confidence threshold for predictions (default: 0.5)

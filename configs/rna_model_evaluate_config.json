@@ -17,9 +17,10 @@
   },
 
   "datasets": {
-    "available": ["synthetic", "bprna", "pdb_ts1", "pdb_ts2", "pdb_ts3"],
+    "available": ["synthetic", "bprna", "pdb_ts1", "pdb_ts2", "pdb_ts3", "pdb_ts_hard", "all"],
     "default": "synthetic",
-    "test_data_dir": "examples/data/test"
+    "test_data_dir": "examples/data",
+    "test_sets_file": "test_sets.plk"
   },
 
   "metrics": {

@@ -243,11 +243,13 @@ def test_evaluate_rejects_long_sequence_before_model_load(
     loaded = []
     sequence = "A" * 501
     sample = {
-        "id": "too_long",
+        "sample_id": "too_long",
         "sequence": sequence,
         "structure_matrix": np.zeros((len(sequence), len(sequence)), dtype=int),
         "length": len(sequence),
         "dataset": "synthetic",
+        "is_pdb": False,
+        "source_file": "test_sets.plk",
     }
 
     def fail_if_loaded(*args, **kwargs):
@@ -255,7 +257,33 @@ def test_evaluate_rejects_long_sequence_before_model_load(
         raise AssertionError("model load should not run")
 
     monkeypatch.setattr(runtime, "load_model", fail_if_loaded)
-    monkeypatch.setattr(script, "create_mock_test_data", lambda dataset: [sample])
+    monkeypatch.setattr(
+        script,
+        "load_official_test_sets",
+        lambda data_dir: (
+            {},
+            {
+                "source_file": "test_sets.plk",
+                "size_bytes": 0,
+                "sha256": "0" * 64,
+            },
+        ),
+    )
+
+    def load_long_sample(
+        selector,
+        test_sets,
+        model_config,
+        **kwargs,
+    ):
+        runtime.validate_sequence(
+            sample["sequence"],
+            model_config,
+            auto_convert_dna=kwargs.get("auto_convert_dna", True),
+        )
+        return [sample]
+
+    monkeypatch.setattr(script, "load_evaluation_samples", load_long_sample)
 
     with pytest.raises(ValueError, match="501.*490|490.*501"):
         script.run_rna_model_evaluate(
