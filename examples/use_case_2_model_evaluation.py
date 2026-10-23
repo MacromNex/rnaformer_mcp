@@ -25,10 +25,13 @@ from typing import Dict, List, Tuple
 # Add the scripts directory to Python path for the shared runtime
 scripts_path = Path(__file__).parent.parent / "scripts"
 repo_path = Path(__file__).parent.parent / "repo" / "RNAformer"
+src_path = Path(__file__).parent.parent / "src"
 sys.path.insert(0, str(scripts_path))
 sys.path.insert(0, str(repo_path))
+sys.path.insert(0, str(src_path))
 
 try:
+    from path_policy import resolve_output_path
     import numpy as np
     import pandas as pd
     from tqdm import tqdm
@@ -405,6 +408,8 @@ def format_evaluation_results(results):
 def save_evaluation_results(results, output_file):
     """Save evaluation results to JSON file."""
 
+    output_path = resolve_output_path(output_file)
+
     # Make results JSON serializable
     json_results = {
         'model_path': results['model_path'],
@@ -427,10 +432,11 @@ def save_evaluation_results(results, output_file):
             # Don't save sample_results to keep file size reasonable
         }
 
-    with open(output_file, 'w') as f:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, 'w') as f:
         json.dump(json_results, f, indent=2)
 
-    print(f"\nEvaluation results saved to: {output_file}")
+    print(f"\nEvaluation results saved to: {output_path}")
 
 
 def main():

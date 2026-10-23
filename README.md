@@ -5,7 +5,7 @@ A Model Context Protocol (MCP) server providing access to RNAformer, a deep lear
 ## Quick Start
 
 ### Prerequisites
-- Python 3.10+ with `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
+- Python 3.10-3.11 with `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
 - CUDA-compatible GPU (optional, for accelerated inference)
 - 8GB+ system RAM recommended
 - 8GB+ free disk space for CUDA-enabled PyTorch and model dependencies
@@ -19,12 +19,18 @@ cd rnaformer_mcp
 bash quick_setup.sh
 ```
 
-The script creates `./env` in a temporary sibling directory and only publishes
-it after installation succeeds. It selects `uv`, `mamba`, `conda`,
-`virtualenv`, or `venv` automatically, clones RNAformer at pinned upstream
-commit `196e7dea01e5446cfbcb9e9b594cd10a8b537372`, installs
-`requirements.txt`, removes the unsupported training package `deepspeed` if
-present, runs `pip check`, and smoke-tests the server imports.
+The script selects `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
+automatically and clones RNAformer at pinned upstream commit
+`196e7dea01e5446cfbcb9e9b594cd10a8b537372`. A new environment is created
+directly at its final absolute path, so venv shebangs and `activate` remain
+valid. Installation is followed by an activated-shell smoke test covering
+`python`, `pip --version`, `fastmcp --help`, `pip check`, and MCP server import.
+
+An existing environment is reused only if that complete smoke test passes; it
+is never modified in place. Otherwise the old environment is moved to a
+timestamped `<env>.backup.<timestamp>.<pid>` path, the final environment is
+recreated and validated at `<env>`, and failures remove only the new environment
+and restore the backup. Successful setup prints the retained backup path.
 
 Override defaults when needed:
 
@@ -136,9 +142,10 @@ All scripts successfully:
 - ✅ Validate input parameters
 - ✅ Provide clear error messages and solutions
 
-Generated files default to the `outputs/` root. Set
-`RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to relocate it. Caller paths must be
-relative, must not contain `..`, and must stay inside that root.
+Prediction and evaluation JSON outputs default to the `outputs/` root. Set
+`RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to relocate it. Caller output paths
+must be relative, must not contain `..`, and must stay inside that root;
+downloaded model and dataset artifacts use their configured artifact directory.
 
 ## Installed Packages
 
@@ -146,7 +153,8 @@ relative, must not contain `..`, and must stay inside that root.
 
 - MCP: `fastmcp==2.14.1`, `mcp==1.26.0`, `pydantic==2.11.7`, `loguru==0.7.3`
 - Model runtime: `torch==2.1.0`, `numpy==1.26.4`, `PyYAML==6.0.3`,
-  `einops==0.8.2`, `loralib==0.1.2`, `rotary-embedding-torch==0.5.3`
+  `setuptools==69.5.1`, `einops==0.8.2`, `loralib==0.1.2`,
+  `rotary-embedding-torch==0.5.3`
 - Evaluation and progress output: `pandas==2.0.2`, `tabulate==0.10.0`,
   `tqdm==4.70.1`
 
@@ -162,7 +170,7 @@ supported by this MCP setup.
 ├── README.md                      # This file
 ├── requirements.txt               # Inference dependencies
 ├── requirements-dev.txt           # Test dependencies
-├── quick_setup.sh                 # Atomic pinned-commit installer
+├── quick_setup.sh                 # Transactional pinned-commit installer
 ├── env/                           # Isolated Python environment
 ├── outputs/                       # Default output root (created on demand)
 ├── src/                          # MCP server source code
@@ -403,7 +411,7 @@ ImportError: No module named 'RNAformer'
 
 1. **Repair dependencies**: `./env/bin/python -m pip install -r requirements.txt`
 2. **Check consistency**: `./env/bin/python -m pip check`
-3. **Rebuild atomically**: `bash quick_setup.sh`
+3. **Rebuild transactionally**: `bash quick_setup.sh`
 
 ## Technical Details
 
@@ -452,7 +460,7 @@ GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACC
 ## Development Notes
 
 ### Environment Strategy
-- **Single inference environment**: Python 3.10+ with the pinned requirements
+- **Single inference environment**: Python 3.10-3.11 with the pinned requirements
 - **Package managers**: `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
 - **Upstream source**: cloned only at `196e7dea01e5446cfbcb9e9b594cd10a8b537372`
 - **Precision**: explicit fp32 for model parameters and inference on CPU/CUDA
@@ -461,7 +469,7 @@ GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACC
 
 ### Installation Verification
 The installation process includes automatic verification of:
-- [x] Python 3.10+ compatibility
+- [x] Python 3.10-3.11 compatibility
 - [x] Inference requirements and a passing `pip check`
 - [x] FastMCP, MCP, Pydantic, Loguru, PyTorch, and RNAformer imports
 - [x] MCP server module import

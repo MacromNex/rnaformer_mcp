@@ -15,8 +15,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 SCRIPTS = ROOT / "scripts"
+EXAMPLES = ROOT / "examples"
 
-for path in (SRC, SCRIPTS):
+for path in (SRC, SCRIPTS, EXAMPLES):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
@@ -498,3 +499,83 @@ def test_internal_job_output_path_is_trusted(
 
     assert status["status"] == "completed", status
     assert (tmp_path / "jobs" / job_id / "output.json").read_text() == "trusted"
+
+
+def prediction_example_payload() -> dict:
+    return {
+        "sequence": "ACGU",
+        "sequence_length": 4,
+        "base_pairs": [],
+        "confidence_scores": [],
+        "matrix_pairs": [],
+        "matrix_confidence_scores": [],
+        "raw_total_pairs": 0,
+        "decode_strategy": "greedy_noncrossing",
+        "cycling_applied": 0,
+        "cycling_steps": 0,
+        "device": "cpu",
+        "model_path": "model.pth",
+        "config_path": "model.yml",
+    }
+
+
+def evaluation_example_payload() -> dict:
+    return {
+        "model_path": "model.pth",
+        "config_path": "model.yml",
+        "cycling_steps": 0,
+        "cycling_applied": 0,
+        "decode_strategy": "greedy_noncrossing",
+        "device": "cpu",
+        "evaluation_time_seconds": 0.1,
+        "dataset_results": {
+            "pdb_ts1": {
+                "dataset_name": "pdb_ts1",
+                "num_samples": 1,
+                "processed_samples": 1,
+                "cycling_steps": 0,
+                "overall_metrics": {"f1_score": 0.0},
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("module_name", "saver_name", "payload_factory"),
+    [
+        (
+            "use_case_1_rna_prediction",
+            "save_results",
+            prediction_example_payload,
+        ),
+        (
+            "use_case_2_model_evaluation",
+            "save_evaluation_results",
+            evaluation_example_payload,
+        ),
+    ],
+)
+def test_example_scripts_route_outputs_through_path_policy(
+    module_name: str,
+    saver_name: str,
+    payload_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_root = tmp_path / "outputs"
+    working_dir = tmp_path / "cwd"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    monkeypatch.setenv("RNAFORMER_OUTPUT_ROOT", str(output_root))
+    module = importlib.import_module(module_name)
+    save = getattr(module, saver_name)
+
+    save(payload_factory(), "examples/nested/result.json")
+
+    expected = output_root / "examples" / "nested" / "result.json"
+    assert json.loads(expected.read_text())["device"] == "cpu"
+    assert not (working_dir / "examples").exists()
+
+    with pytest.raises(ValueError, match="(?i)output"):
+        save(payload_factory(), "../escaped.json")
+    assert not (tmp_path / "escaped.json").exists()

@@ -23,10 +23,13 @@ from pathlib import Path
 # Add the scripts directory to Python path for the shared runtime
 scripts_path = Path(__file__).parent.parent / "scripts"
 repo_path = Path(__file__).parent.parent / "repo" / "RNAformer"
+src_path = Path(__file__).parent.parent / "src"
 sys.path.insert(0, str(scripts_path))
 sys.path.insert(0, str(repo_path))
+sys.path.insert(0, str(src_path))
 
 try:
+    from path_policy import resolve_output_path
     import rnaformer_runtime
 except ImportError as e:
     print(f"Error importing required modules: {e}")
@@ -121,6 +124,8 @@ def format_output(results):
 def save_results(results, output_file):
     """Save prediction results to JSON file."""
 
+    output_path = resolve_output_path(output_file)
+
     # Convert numpy types to Python types for JSON serialization
     json_results = {
         'sequence': results['sequence'],
@@ -140,10 +145,11 @@ def save_results(results, output_file):
         'config_path': results['config_path']
     }
 
-    with open(output_file, 'w') as f:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, 'w') as f:
         json.dump(json_results, f, indent=2)
 
-    print(f"\nResults saved to: {output_file}")
+    print(f"\nResults saved to: {output_path}")
 
 
 def main():

@@ -193,7 +193,7 @@ Run `bash quick_setup.sh`, then use `./env/bin/python`.
 
 Install the pinned inference profile with `python -m pip install -r
 requirements.txt`. It includes FastMCP/MCP, Pydantic, Loguru, PyTorch, NumPy,
-PyYAML, einops, LoRA, rotary embeddings, pandas, tabulate, and tqdm.
+PyYAML, setuptools, einops, LoRA, rotary embeddings, pandas, tabulate, and tqdm.
 `requirements-dev.txt` adds pytest.
 
 Training dependencies, including `deepspeed`, are unsupported in this
@@ -243,7 +243,7 @@ examples/
 
 ### Environment Issues
 ```bash
-# Reuse or atomically rebuild the environment
+# Reuse only after validation or rebuild transactionally
 bash quick_setup.sh
 source ./env/bin/activate
 ```

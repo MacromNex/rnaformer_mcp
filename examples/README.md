@@ -88,17 +88,17 @@ python use_case_3_download_models.py --status
 # Create sample data for testing
 python use_case_3_download_models.py --create_samples
 
-# Download specific models (demo mode)
+# Download a specific model
 python use_case_3_download_models.py --model intra_family
+
+# Download the single official fixture through the production manager
 python use_case_3_download_models.py --dataset test_sets
 ```
 
 **Features**:
-- Model availability checking
-- Download progress tracking
-- Sample data generation
-- Disk usage reporting
-- File integrity verification
+- Delegates URLs, hashes, retries, and artifact catalog to `scripts/rna_model_manager.py`
+- Uses the single official `datasets/test_sets.plk` artifact
+- Supports model availability checks, status, sample data, and integrity verification
 
 ---
 
@@ -145,7 +145,7 @@ The `data/` directory contains example RNA sequences for testing:
 ## Requirements
 
 All scripts require:
-- Python 3.10+
+- Python 3.10-3.11
 - The pinned inference dependencies in `../requirements.txt`
 - No training stack; `deepspeed` is unsupported in this profile
 
@@ -169,9 +169,10 @@ All scripts require:
 
 ## Output Formats
 
-Relative output paths are confined to the `outputs/` root by default. Set
-`RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to change the root; absolute paths and
-`..` segments are rejected.
+Prediction and evaluation JSON paths are confined to the `outputs/` root by
+default. Set `RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to change the root;
+absolute paths and `..` segments are rejected. Downloaded model and dataset
+artifacts stay under the selected `--base_dir` instead of the output root.
 
 ### Prediction Output
 ```json

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the pinned RNAformer inference runtime in an isolated environment.
+# Install the pinned RNAformer inference runtime at its final path.
 
 set -Eeuo pipefail
 
@@ -12,19 +12,45 @@ UPSTREAM_URL="${RNAFORMER_UPSTREAM_URL:-https://github.com/automl/RNAformer.git}
 UPSTREAM_COMMIT="196e7dea01e5446cfbcb9e9b594cd10a8b537372"
 REQUIREMENTS_FILE="${ROOT_DIR}/requirements.txt"
 
-STAGING_PARENT=""
-STAGED_ENV=""
 REPO_STAGING=""
+TRANSACTION_ACTIVE=0
+BACKUP_DIR=""
+
+rollback_environment() {
+    set +e
+    if [[ -e "${ENV_DIR}" || -L "${ENV_DIR}" ]]; then
+        rm -rf -- "${ENV_DIR}"
+    fi
+    if [[ -n "${BACKUP_DIR}" && ( -e "${BACKUP_DIR}" || -L "${BACKUP_DIR}" ) ]]; then
+        mv -- "${BACKUP_DIR}" "${ENV_DIR}"
+    fi
+    BACKUP_DIR=""
+    TRANSACTION_ACTIVE=0
+}
 
 cleanup() {
-    if [[ -n "${STAGING_PARENT}" && -d "${STAGING_PARENT}" ]]; then
-        rm -rf -- "${STAGING_PARENT}"
+    local status=$?
+    trap - ERR EXIT
+    if [[ "${TRANSACTION_ACTIVE}" -eq 1 ]]; then
+        rollback_environment
     fi
     if [[ -n "${REPO_STAGING}" && -d "${REPO_STAGING}" ]]; then
         rm -rf -- "${REPO_STAGING}"
     fi
+    exit "${status}"
 }
+
+on_error() {
+    local status=$?
+    trap - ERR
+    if [[ "${TRANSACTION_ACTIVE}" -eq 1 ]]; then
+        rollback_environment
+    fi
+    exit "${status}"
+}
+
 trap cleanup EXIT
+trap on_error ERR
 
 fail() {
     printf 'Error: %s\n' "$*" >&2
@@ -44,16 +70,14 @@ require_command() {
     local command_name="$1"
     if ! command -v "${command_name}" >/dev/null 2>&1; then
         fail "Required command not found: ${command_name}"
-        return 1
     fi
 }
 
 check_base_python() {
     require_command "${BASE_PYTHON}"
     if ! "${BASE_PYTHON}" -c \
-        'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-        fail "Python 3.10 or newer is required (configured interpreter: ${BASE_PYTHON})."
-        return 1
+        'import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] < (3, 12) else 1)'; then
+        fail "Python 3.10-3.11 is required (configured interpreter: ${BASE_PYTHON})."
     fi
 }
 
@@ -63,7 +87,6 @@ check_ensurepip() {
             "Install python3-venv (for example: apt-get install python3-venv)," \
             "or install uv/virtualenv and rerun quick_setup.sh." >&2
         fail "ensurepip is unavailable, so '${BASE_PYTHON} -m venv' cannot install pip."
-        return 1
     fi
 }
 
@@ -77,7 +100,6 @@ select_environment_manager() {
                 ;;
             *)
                 fail "Unknown RNAFORMER_ENV_MANAGER '${requested}'."
-                return 1
                 ;;
         esac
         return 0
@@ -98,83 +120,97 @@ select_environment_manager() {
             "The configured Python lacks ensurepip. Install python3-venv," \
             "or install uv/virtualenv and rerun quick_setup.sh." >&2
         fail "No usable environment manager found (uv, mamba, conda, virtualenv, or venv)."
-        return 1
     fi
 }
 
-environment_is_ready() {
-    [[ -x "${ENV_DIR}/bin/python" ]] &&
-        "${ENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1
-}
-
-create_staged_environment() {
+create_environment() {
     local manager="$1"
-    local env_parent env_name
-    env_parent="$(dirname -- "${ENV_DIR}")"
-    env_name="$(basename -- "${ENV_DIR}")"
-
-    STAGING_PARENT="$(mktemp -d "${env_parent}/.${env_name}.tmp.XXXXXX")"
-    STAGED_ENV="${STAGING_PARENT}/${env_name}"
 
     case "${manager}" in
         uv)
             require_command uv
-            uv venv --python "${BASE_PYTHON}" --seed "${STAGED_ENV}"
+            uv venv --python "${BASE_PYTHON}" --seed "${ENV_DIR}"
             ;;
         mamba)
             require_command mamba
-            mamba create --yes --prefix "${STAGED_ENV}" python=3.10 pip
+            mamba create --yes --prefix "${ENV_DIR}" python=3.10 pip
             ;;
         conda)
             require_command conda
-            conda create --yes --prefix "${STAGED_ENV}" python=3.10 pip
+            conda create --yes --prefix "${ENV_DIR}" python=3.10 pip
             ;;
         venv)
             check_ensurepip
-            "${BASE_PYTHON}" -m venv "${STAGED_ENV}"
+            "${BASE_PYTHON}" -m venv "${ENV_DIR}"
             ;;
         virtualenv)
             require_command virtualenv
-            virtualenv --python "${BASE_PYTHON}" "${STAGED_ENV}"
+            virtualenv --python "${BASE_PYTHON}" "${ENV_DIR}"
             ;;
         *)
             fail "Unsupported environment manager: ${manager}"
-            return 1
             ;;
     esac
 
-    if [[ ! -x "${STAGED_ENV}/bin/python" ]]; then
-        fail "The ${manager} environment did not create ${STAGED_ENV}/bin/python."
-        return 1
+    if [[ ! -x "${ENV_DIR}/bin/python" ]]; then
+        fail "The ${manager} environment did not create ${ENV_DIR}/bin/python."
     fi
-    if ! "${STAGED_ENV}/bin/python" -m pip --version >/dev/null 2>&1; then
+    if ! "${ENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1; then
         fail "The ${manager} environment does not contain a working pip."
-        return 1
     fi
 }
 
-publish_staged_environment() {
-    local backup=""
+install_requirements() {
+    "${ENV_DIR}/bin/python" -m pip install --disable-pip-version-check \
+        --requirement "${REQUIREMENTS_FILE}"
+}
 
-    if [[ -e "${ENV_DIR}" || -L "${ENV_DIR}" ]]; then
-        backup="${ENV_DIR}.old.$$"
-        mv -- "${ENV_DIR}" "${backup}"
-    fi
+smoke_environment() {
+    (
+        set -euo pipefail
+        # shellcheck disable=SC1091
+        source "${ENV_DIR}/bin/activate" &&
+        command -v python >/dev/null &&
+        python --version &&
+        pip --version &&
+        fastmcp --help >/dev/null &&
+        python -m pip check &&
+        PYTHONPATH="${REPO_DIR}:${ROOT_DIR}/src:${ROOT_DIR}/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+            python -c '
+import sys
 
-    if ! mv -- "${STAGED_ENV}" "${ENV_DIR}"; then
-        if [[ -n "${backup}" && -e "${backup}" ]]; then
-            mv -- "${backup}" "${ENV_DIR}"
-        fi
-        fail "Could not publish the completed environment at ${ENV_DIR}."
-        return 1
-    fi
+import fastmcp
+import mcp
+import pydantic
+import loguru
+import setuptools
+import torch
+import numpy
+import yaml
+import einops
+import loralib
+import rotary_embedding_torch
+import pandas
+import tabulate
+import tqdm
 
-    if [[ -n "${backup}" ]]; then
-        rm -rf -- "${backup}"
+from RNAformer.model.RNAformer import RiboFormer
+import server
+
+assert (3, 10) <= sys.version_info[:2] < (3, 12)
+assert RiboFormer is not None
+assert server.mcp is not None
+'
+    )
+}
+
+make_backup_path() {
+    local backup
+    backup="${ENV_DIR}.backup.$(date -u '+%Y%m%dT%H%M%S%NZ').$$"
+    if [[ -e "${backup}" || -L "${backup}" ]]; then
+        fail "Backup path already exists: ${backup}"
     fi
-    rm -rf -- "${STAGING_PARENT}"
-    STAGING_PARENT=""
-    STAGED_ENV=""
+    printf '%s\n' "${backup}"
 }
 
 ensure_upstream() {
@@ -189,13 +225,11 @@ ensure_upstream() {
         fi
         printf '%s\n' "Move '${REPO_DIR}' aside and rerun quick_setup.sh." >&2
         fail "Existing RNAformer checkout is at '${current_commit:-unknown}', expected ${UPSTREAM_COMMIT}."
-        return 1
     fi
 
     if [[ -e "${REPO_DIR}" ]]; then
         printf '%s\n' "Move it aside and rerun quick_setup.sh." >&2
         fail "Existing path is not a pinned RNAformer checkout: ${REPO_DIR}"
-        return 1
     fi
 
     require_command git
@@ -208,54 +242,11 @@ ensure_upstream() {
     current_commit="$(git -C "${checkout}" rev-parse HEAD)"
     if [[ "${current_commit}" != "${UPSTREAM_COMMIT}" ]]; then
         fail "Cloned RNAformer at '${current_commit}', expected ${UPSTREAM_COMMIT}."
-        return 1
     fi
 
     mv -- "${checkout}" "${REPO_DIR}"
     rm -rf -- "${REPO_STAGING}"
     REPO_STAGING=""
-}
-
-install_requirements() {
-    local env_python="$1"
-
-    if "${env_python}" -c \
-        'import importlib.util; raise SystemExit(0 if importlib.util.find_spec("deepspeed") else 1)' \
-        >/dev/null 2>&1; then
-        printf 'Removing unsupported training dependency: deepspeed\n'
-        "${env_python}" -m pip uninstall --yes deepspeed
-    fi
-
-    "${env_python}" -m pip install --disable-pip-version-check \
-        --requirement "${REQUIREMENTS_FILE}"
-}
-
-smoke_test() {
-    local env_python="$1"
-
-    "${env_python}" -m pip check
-    PYTHONPATH="${REPO_DIR}:${ROOT_DIR}/src:${ROOT_DIR}/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
-        "${env_python}" -c '
-import fastmcp
-import mcp
-import pydantic
-import loguru
-import torch
-import numpy
-import yaml
-import einops
-import loralib
-import rotary_embedding_torch
-import pandas
-import tabulate
-import tqdm
-
-from RNAformer.model.RNAformer import RiboFormer
-import server
-
-assert RiboFormer is not None
-assert server.mcp is not None
-'
 }
 
 main() {
@@ -268,27 +259,33 @@ main() {
     printf 'Setting up RNAformer MCP inference environment\n'
     ensure_upstream
 
-    local env_python="${ENV_DIR}/bin/python"
-    if environment_is_ready; then
-        printf 'Reusing existing environment at %s\n' "${ENV_DIR}"
+    if [[ -e "${ENV_DIR}" || -L "${ENV_DIR}" ]]; then
+        if smoke_environment; then
+            printf 'Reusing validated existing environment at %s\n' "${ENV_DIR}"
+            printf 'Activate with: source %s/bin/activate\n' "${ENV_DIR}"
+            return 0
+        fi
+        printf 'Existing environment failed validation; replacing it transactionally.\n'
+        BACKUP_DIR="$(make_backup_path)"
+        mv -- "${ENV_DIR}" "${BACKUP_DIR}"
+        TRANSACTION_ACTIVE=1
     else
-        check_base_python
-        local manager
-        manager="$(select_environment_manager "${ENV_MANAGER}")"
-        printf 'Creating environment with %s at %s\n' "${manager}" "${ENV_DIR}"
-        create_staged_environment "${manager}"
-        env_python="${STAGED_ENV}/bin/python"
+        TRANSACTION_ACTIVE=1
     fi
 
-    install_requirements "${env_python}"
-    smoke_test "${env_python}"
+    check_base_python
+    local manager
+    manager="$(select_environment_manager "${ENV_MANAGER}")"
+    printf 'Creating environment with %s at %s\n' "${manager}" "${ENV_DIR}"
+    create_environment "${manager}"
+    install_requirements
+    smoke_environment
 
-    if [[ -n "${STAGED_ENV}" ]]; then
-        publish_staged_environment
-        env_python="${ENV_DIR}/bin/python"
+    TRANSACTION_ACTIVE=0
+    if [[ -n "${BACKUP_DIR}" ]]; then
+        printf 'Previous environment backup: %s\n' "${BACKUP_DIR}"
     fi
-
-    printf 'Setup complete: %s\n' "${env_python}"
+    printf 'Setup complete: %s/bin/python\n' "${ENV_DIR}"
     printf 'Activate with: source %s/bin/activate\n' "${ENV_DIR}"
 }
 
