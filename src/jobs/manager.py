@@ -14,6 +14,7 @@ from path_policy import (
     INTERNAL_OUTPUT_ROOT_ENV,
     PathPolicyError,
     resolve_job_directory,
+    resolve_job_file,
 )
 
 class JobStatus(Enum):
@@ -95,11 +96,11 @@ class JobManager:
                             cmd.extend([f"--{key}", str(value)])
 
                 # Set output paths
-                output_file = job_dir / "output.json"
+                output_file = resolve_job_file(job_dir, "output.json")
                 cmd.extend(["--output", str(output_file)])
 
                 # Run script
-                log_file = job_dir / "job.log"
+                log_file = resolve_job_file(job_dir, "job.log")
                 job_environment = os.environ.copy()
                 job_environment[INTERNAL_OUTPUT_ROOT_ENV] = str(job_dir.resolve())
                 with open(log_file, 'w') as log:
@@ -136,11 +137,11 @@ class JobManager:
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
         """Get status of a submitted job."""
         try:
-            resolve_job_directory(self.jobs_dir, job_id)
+            job_dir = resolve_job_directory(self.jobs_dir, job_id)
+            metadata = self._load_metadata(job_id, job_dir)
         except PathPolicyError as exc:
             return {"status": "error", "error": str(exc)}
 
-        metadata = self._load_metadata(job_id)
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
 
@@ -162,10 +163,10 @@ class JobManager:
         """Get results of a completed job."""
         try:
             job_dir = resolve_job_directory(self.jobs_dir, job_id)
+            metadata = self._load_metadata(job_id, job_dir)
         except PathPolicyError as exc:
             return {"status": "error", "error": str(exc)}
 
-        metadata = self._load_metadata(job_id)
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
 
@@ -176,7 +177,10 @@ class JobManager:
             }
 
         # Load output
-        output_file = job_dir / "output.json"
+        try:
+            output_file = resolve_job_file(job_dir, "output.json")
+        except PathPolicyError as exc:
+            return {"status": "error", "error": str(exc)}
 
         if output_file.exists():
             with open(output_file) as f:
@@ -189,10 +193,9 @@ class JobManager:
         """Get log output from a job."""
         try:
             job_dir = resolve_job_directory(self.jobs_dir, job_id)
+            log_file = resolve_job_file(job_dir, "job.log")
         except PathPolicyError as exc:
             return {"status": "error", "error": str(exc)}
-
-        log_file = job_dir / "job.log"
 
         if not log_file.exists():
             return {"status": "error", "error": f"Log not found for job {job_id}"}
@@ -210,17 +213,22 @@ class JobManager:
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
         """Cancel a running job."""
         try:
-            resolve_job_directory(self.jobs_dir, job_id)
+            job_dir = resolve_job_directory(self.jobs_dir, job_id)
         except PathPolicyError as exc:
             return {"status": "error", "error": str(exc)}
 
         if job_id in self._running_jobs:
+            try:
+                meta_file = resolve_job_file(job_dir, "metadata.json")
+                metadata = self._read_metadata_file(meta_file)
+            except PathPolicyError as exc:
+                return {"status": "error", "error": str(exc)}
+
             self._running_jobs[job_id].terminate()
-            metadata = self._load_metadata(job_id)
             if metadata:
                 metadata["status"] = JobStatus.CANCELLED.value
                 metadata["completed_at"] = datetime.now().isoformat()
-                self._save_metadata(job_id, metadata)
+                self._write_metadata_file(meta_file, metadata)
             return {"status": "success", "message": f"Job {job_id} cancelled"}
 
         return {"status": "error", "error": f"Job {job_id} not running"}
@@ -230,7 +238,17 @@ class JobManager:
         jobs = []
         for job_dir in self.jobs_dir.iterdir():
             if job_dir.is_dir():
-                metadata = self._load_metadata(job_dir.name)
+                try:
+                    resolved_job_dir = resolve_job_directory(
+                        self.jobs_dir,
+                        job_dir.name,
+                    )
+                    metadata = self._load_metadata(
+                        job_dir.name,
+                        resolved_job_dir,
+                    )
+                except PathPolicyError:
+                    continue
                 if metadata:
                     if status is None or metadata["status"] == status:
                         jobs.append({
@@ -244,18 +262,34 @@ class JobManager:
 
     def _save_metadata(self, job_id: str, metadata: Dict):
         """Save job metadata to disk."""
-        meta_file = self.jobs_dir / job_id / "metadata.json"
-        meta_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(meta_file, 'w') as f:
-            json.dump(metadata, f, indent=2)
+        job_dir = resolve_job_directory(self.jobs_dir, job_id)
+        meta_file = resolve_job_file(job_dir, "metadata.json")
+        self._write_metadata_file(meta_file, metadata)
 
-    def _load_metadata(self, job_id: str) -> Optional[Dict]:
+    def _load_metadata(
+        self,
+        job_id: str,
+        job_dir: Optional[Path] = None,
+    ) -> Optional[Dict]:
         """Load job metadata from disk."""
-        meta_file = self.jobs_dir / job_id / "metadata.json"
+        job_dir = job_dir or resolve_job_directory(self.jobs_dir, job_id)
+        meta_file = resolve_job_file(job_dir, "metadata.json")
+        return self._read_metadata_file(meta_file)
+
+    @staticmethod
+    def _read_metadata_file(meta_file: Path) -> Optional[Dict]:
+        """Read metadata from an already confined file path."""
         if meta_file.exists():
             with open(meta_file) as f:
                 return json.load(f)
         return None
+
+    @staticmethod
+    def _write_metadata_file(meta_file: Path, metadata: Dict):
+        """Write metadata to an already confined file path."""
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(meta_file, 'w') as f:
+            json.dump(metadata, f, indent=2)
 
 # Global job manager instance
 job_manager = JobManager()

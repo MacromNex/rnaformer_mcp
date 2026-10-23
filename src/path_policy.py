@@ -113,3 +113,20 @@ def resolve_job_directory(jobs_root: PathValue, job_id: str) -> Path:
         return _resolve_within(root, root / validated_id, "Job path")
     except PathPolicyError as exc:
         raise PathPolicyError(f"Invalid job_id: {exc}") from exc
+
+
+def resolve_job_file(job_dir: PathValue, filename: str) -> Path:
+    """Resolve a fixed job filename and confine it to the job directory."""
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in {".", ".."}
+        or Path(filename).name != filename
+    ):
+        raise PathPolicyError(f"Invalid job file name: {filename!r}")
+
+    root = Path(job_dir).resolve()
+    try:
+        return _resolve_within(root, root / filename, "Job file path")
+    except PathPolicyError as exc:
+        raise PathPolicyError(f"Invalid job file path: {exc}") from exc

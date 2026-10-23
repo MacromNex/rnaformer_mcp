@@ -293,6 +293,108 @@ def test_valid_job_id_keeps_existing_log_tail_behavior(tmp_path: Path) -> None:
     assert log["log_lines"] == ["two\n", "three\n"]
 
 
+def test_status_rejects_symlinked_metadata_file(tmp_path: Path) -> None:
+    from jobs.manager import JobManager
+
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "abcdef12"
+    job_dir.mkdir(parents=True)
+    outside_metadata = tmp_path / "outside-metadata.json"
+    outside_metadata.write_text(
+        json.dumps(
+            {
+                "job_id": "abcdef12",
+                "job_name": "secret-job",
+                "status": "completed",
+            }
+        )
+    )
+    (job_dir / "metadata.json").symlink_to(outside_metadata)
+    manager = JobManager(jobs_dir)
+
+    response = manager.get_job_status("abcdef12")
+
+    assert response["status"] == "error"
+    assert "secret-job" not in json.dumps(response)
+
+
+def test_result_rejects_symlinked_output_file(tmp_path: Path) -> None:
+    from jobs.manager import JobManager
+
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "abcdef12"
+    job_dir.mkdir(parents=True)
+    (job_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "job_id": "abcdef12",
+                "job_name": "valid",
+                "status": "completed",
+            }
+        )
+    )
+    outside_output = tmp_path / "outside-output.json"
+    outside_output.write_text('{"secret": "do-not-read"}')
+    (job_dir / "output.json").symlink_to(outside_output)
+    manager = JobManager(jobs_dir)
+
+    response = manager.get_job_result("abcdef12")
+
+    assert response["status"] == "error"
+    assert "do-not-read" not in json.dumps(response)
+
+
+def test_log_rejects_symlinked_log_file(tmp_path: Path) -> None:
+    from jobs.manager import JobManager
+
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "abcdef12"
+    job_dir.mkdir(parents=True)
+    outside_log = tmp_path / "outside.log"
+    outside_log.write_text("do-not-read\n")
+    (job_dir / "job.log").symlink_to(outside_log)
+    manager = JobManager(jobs_dir)
+
+    response = manager.get_job_log("abcdef12")
+
+    assert response["status"] == "error"
+    assert "do-not-read" not in json.dumps(response)
+
+
+def test_cancel_rejects_symlinked_metadata_before_terminate_or_rewrite(
+    tmp_path: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    class FakeProcess:
+        terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "abcdef12"
+    job_dir.mkdir(parents=True)
+    outside_metadata = tmp_path / "outside-metadata.json"
+    original_metadata = {
+        "job_id": "abcdef12",
+        "job_name": "secret-job",
+        "status": "running",
+        "completed_at": None,
+    }
+    outside_metadata.write_text(json.dumps(original_metadata))
+    (job_dir / "metadata.json").symlink_to(outside_metadata)
+    manager = JobManager(jobs_dir)
+    process = FakeProcess()
+    manager._running_jobs["abcdef12"] = process
+
+    response = manager.cancel_job("abcdef12")
+
+    assert response["status"] == "error"
+    assert process.terminated is False
+    assert json.loads(outside_metadata.read_text()) == original_metadata
+
+
 def test_internal_job_output_path_is_trusted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
