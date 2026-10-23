@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Optional, List
 import sys
 import json
-import tempfile
 
 # Setup paths
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -24,23 +23,6 @@ from stdio_transport import run_stdio
 
 # Create MCP server
 mcp = FastMCP("RNAformer")
-
-
-def _cleanup_staging_paths(paths: List[Path | str]) -> None:
-    """Remove controller-created batch staging data after submit failure."""
-    resolved_paths = [Path(path) for path in paths]
-    for path in sorted(
-        resolved_paths,
-        key=lambda item: len(item.parts),
-        reverse=True,
-    ):
-        try:
-            if path.is_dir() and not path.is_symlink():
-                path.rmdir()
-            else:
-                path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 # ==============================================================================
@@ -287,7 +269,7 @@ def submit_batch_rna_prediction(
     except PathPolicyError as exc:
         return {"status": "error", "error": f"Invalid output_dir: {exc}"}
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="rna_batch_"))
+    temp_dir = job_manager.create_staging_directory(prefix="rna_batch_")
     sequences_file = temp_dir / "sequences.fasta"
 
     with open(sequences_file, 'w') as f:
@@ -310,10 +292,10 @@ def submit_batch_rna_prediction(
             cleanup_paths=cleanup_paths,
         )
     except Exception as exc:
-        _cleanup_staging_paths(cleanup_paths)
+        job_manager.cleanup_staging_paths(cleanup_paths)
         return {"status": "error", "error": f"Could not submit batch job: {exc}"}
     if response.get("status") != "submitted":
-        _cleanup_staging_paths(cleanup_paths)
+        job_manager.cleanup_staging_paths(cleanup_paths)
     return response
 
 # ==============================================================================

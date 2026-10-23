@@ -102,10 +102,11 @@ def test_job_output_dir_is_job_scoped_published_and_staging_cleaned(
     from jobs.manager import JobManager
 
     script = helper_script(tmp_path)
-    staging_file = tmp_path / "staged-input.txt"
+    manager = JobManager(tmp_path / "jobs")
+    staging_dir = manager.create_staging_directory()
+    staging_file = staging_dir / "staged-input.txt"
     staging_file.write_text("controller-owned staging")
     output_dir = tmp_path / "requested-output" / "batch"
-    manager = JobManager(tmp_path / "jobs")
 
     submitted = manager.submit_job(
         str(script),
@@ -113,7 +114,7 @@ def test_job_output_dir_is_job_scoped_published_and_staging_cleaned(
         job_name="published-output",
         output_dir=output_dir,
         output_stem="batch",
-        cleanup_paths=[staging_file],
+        cleanup_paths=[staging_file, staging_dir],
     )
     job_id = submitted["job_id"]
     output_file = Path(submitted["output_file"])
@@ -132,6 +133,7 @@ def test_job_output_dir_is_job_scoped_published_and_staging_cleaned(
     assert result["output_file"] == str(output_file)
     assert result["result"]["marker"] == "published"
     assert staging_file.exists() is False
+    assert staging_dir.exists() is False
 
     metadata = json.loads(
         (tmp_path / "jobs" / job_id / "metadata.json").read_text()
@@ -230,6 +232,49 @@ def test_batch_script_processes_two_sequences_and_writes_results(
     assert predicted_sequences == ["ACGU", "UGCA"]
 
 
+def test_batch_script_fails_mixed_valid_and_header_only_sequence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    batch = importlib.import_module("batch_rna_predict")
+    predicted_sequences = fake_batch_runtime(monkeypatch)
+    model_path, config_path = batch_config_files(tmp_path)
+    sequences_file = tmp_path / "mixed.fasta"
+    sequences_file.write_text(">valid\nACGUACGU\n>empty\n")
+    output_file = tmp_path / "results" / "mixed.json"
+    monkeypatch.setenv("RNAFORMER_INTERNAL_OUTPUT_ROOT", str(tmp_path))
+
+    exit_code = batch.main(
+        [
+            "--sequences_file",
+            str(sequences_file),
+            "--output",
+            str(output_file),
+            "--model_path",
+            str(model_path),
+            "--config_path",
+            str(config_path),
+            "--cycling",
+            "2",
+            "--threshold",
+            "0.5",
+            "--device",
+            "cpu",
+        ]
+    )
+
+    assert exit_code != 0
+    payload = json.loads(output_file.read_text())
+    assert payload["total_sequences"] == 2
+    assert payload["successful_sequences"] == 1
+    assert payload["failed_sequences"] == 1
+    assert [item["sequence_id"] for item in payload["batch_results"]] == [1, 2]
+    assert payload["batch_results"][0]["success"] is True
+    assert payload["batch_results"][1]["success"] is False
+    assert "empty" in payload["batch_results"][1]["error"].lower()
+    assert predicted_sequences == ["ACGUACGU"]
+
+
 def test_batch_script_writes_partial_failure_and_exits_nonzero(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -302,6 +347,56 @@ def test_batch_script_rejects_empty_input_with_nonzero_exit(
     assert payload["batch_results"] == []
     assert payload["total_sequences"] == 0
     assert "empty" in payload["error"].lower()
+
+
+def test_stale_reconciliation_cleans_confined_staging_paths(
+    tmp_path: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    jobs_dir = tmp_path / "jobs"
+    manager = JobManager(jobs_dir)
+    staging_dir = manager.create_staging_directory(prefix="batch_")
+    staged_file = staging_dir / "sequences.fasta"
+    staged_file.write_text(">valid\nACGU\n")
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("must survive")
+
+    job_id = "abcdef12"
+    job_dir = jobs_dir / job_id
+    job_dir.mkdir()
+    metadata_path = job_dir / "metadata.json"
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "job_name": "stale-batch",
+                "status": "running",
+                "submitted_at": "2026-10-24T00:00:00",
+                "started_at": "2026-10-24T00:00:01",
+                "completed_at": None,
+                "error": None,
+                "owner_pid": 2_147_483_647,
+                "owner_identity": None,
+                "process_group_pid": None,
+                "process_group_identity": None,
+                "cancel_requested": False,
+                "staging_paths": [
+                    str(staged_file),
+                    str(staging_dir),
+                    str(outside_file),
+                ],
+            }
+        )
+    )
+
+    JobManager(jobs_dir, termination_grace_seconds=0.1)
+
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["status"] == "failed"
+    assert staged_file.exists() is False
+    assert staging_dir.exists() is False
+    assert outside_file.read_text() == "must survive"
 
 
 def test_evaluation_submits_supported_args_and_output_directory(

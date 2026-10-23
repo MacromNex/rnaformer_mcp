@@ -27,6 +27,7 @@ def read_sequences(sequences_file: Union[str, Path]) -> list[str]:
     """Read FASTA-like records, rejecting empty input."""
     sequences: list[str] = []
     current: list[str] = []
+    record_seen = False
 
     with open(sequences_file) as handle:
         for raw_line in handle:
@@ -34,13 +35,15 @@ def read_sequences(sequences_file: Union[str, Path]) -> list[str]:
             if not line or line.startswith(";"):
                 continue
             if line.startswith(">"):
-                if current:
+                if record_seen:
                     sequences.append("".join(current))
-                    current = []
+                current = []
+                record_seen = True
                 continue
             current.append(line)
+            record_seen = True
 
-    if current:
+    if record_seen:
         sequences.append("".join(current))
     if not sequences:
         raise ValueError("Batch input is empty")

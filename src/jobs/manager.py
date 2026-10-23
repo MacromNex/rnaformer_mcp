@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -27,6 +28,7 @@ DEFAULT_TERMINATION_GRACE_SECONDS = 2.0
 DEFAULT_TERMINATION_KILL_WAIT_SECONDS = 2.0
 PROCESS_POLL_INTERVAL_SECONDS = 0.02
 PROCESS_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+STAGING_DIRECTORY_NAME = ".staging"
 TERMINAL_JOB_STATUSES = {
     "completed",
     "failed",
@@ -107,7 +109,7 @@ class JobManager:
 
         with self._state_lock:
             if self._shutting_down:
-                self._cleanup_staging_paths(staged_paths)
+                self.cleanup_staging_paths(staged_paths)
                 return {
                     "status": "error",
                     "error": "Job manager is shutting down",
@@ -339,6 +341,17 @@ class JobManager:
         stem = re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_")
         return (stem[:64] or "job")
 
+    def _confined_staging_root(self) -> Path:
+        return (self.jobs_dir / STAGING_DIRECTORY_NAME).resolve()
+
+    def create_staging_directory(self, prefix: str = "batch_") -> Path:
+        """Create a controller staging directory confined to the jobs root."""
+        staging_root = self._confined_staging_root()
+        staging_root.mkdir(parents=True, exist_ok=True)
+        return Path(
+            tempfile.mkdtemp(prefix=prefix, dir=staging_root)
+        ).resolve()
+
     def _publish_job_output(
         self,
         job_id: str,
@@ -381,16 +394,27 @@ class JobManager:
         except Exception as exc:
             logger.warning(f"Could not load staging paths for job {job_id}: {exc}")
             return
-        self._cleanup_staging_paths(metadata.get("staging_paths") or [])
+        self.cleanup_staging_paths(metadata.get("staging_paths") or [])
 
-    @staticmethod
-    def _cleanup_staging_paths(staging_paths: list[str]) -> None:
+    def cleanup_staging_paths(self, staging_paths: list[str]) -> None:
+        """Remove staging paths only when they remain under the owned root."""
+        staging_root = self._confined_staging_root()
         for path_value in sorted(
             staging_paths,
             key=lambda item: len(Path(item).parts),
             reverse=True,
         ):
             path = Path(path_value)
+            try:
+                resolved_path = path.resolve(strict=False)
+                if resolved_path == staging_root:
+                    raise ValueError("refusing to remove the staging root")
+                resolved_path.relative_to(staging_root)
+            except (OSError, ValueError):
+                logger.warning(
+                    f"Refusing to remove unconfined staging path {path}"
+                )
+                continue
             try:
                 if path.is_dir() and not path.is_symlink():
                     path.rmdir()
@@ -963,6 +987,10 @@ class JobManager:
             except Exception as exc:
                 logger.warning(
                     f"Could not reconcile metadata for job {job_dir.name}: {exc}"
+                )
+            else:
+                self.cleanup_staging_paths(
+                    metadata.get("staging_paths") or []
                 )
 
     @classmethod
