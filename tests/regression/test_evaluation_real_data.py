@@ -101,12 +101,13 @@ def evaluation_config(tmp_path: Path, data_dir: Path, **overrides) -> dict:
 def fake_evaluation_runtime(
     monkeypatch: pytest.MonkeyPatch,
     matrix_for_sequence=None,
+    max_len: int = 100,
 ) -> list[dict]:
     script = script_module()
     runtime = script.rnaformer_runtime
     calls: list[dict] = []
     model_config = type("Config", (), {})()
-    model_config.RNAformer = type("ModelConfig", (), {"max_len": 100})()
+    model_config.RNAformer = type("ModelConfig", (), {"max_len": max_len})()
 
     def default_matrix(sequence: str) -> np.ndarray:
         return np.zeros((len(sequence), len(sequence)), dtype=float)
@@ -245,6 +246,144 @@ def test_evaluation_maps_public_dataset_aliases(
     assert result["requested_dataset"] == requested_dataset
     assert result["sample_ids"] == [f"{fixture_dataset}-sample"]
     assert calls[0]["is_pdb"] is False
+
+
+def test_evaluation_excludes_over_max_len_rows_with_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture_path = write_official_fixture(
+        tmp_path,
+        {
+            "bprna_ts0": [
+                official_row(
+                    "short-1",
+                    ["A", "C", "G", "U"],
+                    [],
+                    [],
+                    "bprna_ts0",
+                    is_pdb=False,
+                ),
+                official_row(
+                    "too-long",
+                    ["A"] * 501,
+                    [],
+                    [],
+                    "bprna_ts0",
+                    is_pdb=False,
+                ),
+                official_row(
+                    "short-2",
+                    ["U", "G", "C", "A"],
+                    [],
+                    [],
+                    "bprna_ts0",
+                    is_pdb=False,
+                ),
+            ]
+        },
+        monkeypatch,
+    )
+    calls = fake_evaluation_runtime(monkeypatch, max_len=490)
+    script = script_module()
+
+    response = script.run_rna_model_evaluate(
+        "bprna",
+        config=evaluation_config(tmp_path, fixture_path.parent),
+    )
+    result = response["result"]["dataset_results"]["bprna_ts0"]
+
+    assert [call["sequence"] for call in calls] == ["ACGU", "UGCA"]
+    assert result["source_count"] == 3
+    assert result["processed_count"] == 2
+    assert result["processed_samples"] == 2
+    assert result["excluded_count"] == 1
+    assert result["excluded_sample_ids"] == ["too-long"]
+    assert result["exclusions"] == [
+        {
+            "sample_id": "too-long",
+            "sequence_length": 501,
+            "max_len": 490,
+            "reason": "sequence length 501 exceeds model max_len 490",
+        }
+    ]
+
+
+def test_nested_config_controls_data_dir_and_sample_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture_path = write_official_fixture(
+        tmp_path,
+        {
+            "pdb_ts1": [
+                official_row(
+                    f"pdb-{index}",
+                    ["A", "C", "G", "U"],
+                    [],
+                    [],
+                    "pdb_ts1",
+                    is_pdb=True,
+                )
+                for index in range(3)
+            ]
+        },
+        monkeypatch,
+    )
+    calls = fake_evaluation_runtime(monkeypatch)
+    script = script_module()
+    flat_config = evaluation_config(tmp_path, fixture_path.parent)
+    nested_config = {
+        "model": {
+            "path": flat_config["model_path"],
+            "config_path": flat_config["config_path"],
+            "device": "cpu",
+        },
+        "evaluation": {
+            "cycling_steps": 0,
+            "confidence_threshold": 0.5,
+            "max_samples_per_dataset": 2,
+        },
+        "datasets": {
+            "test_data_dir": str(fixture_path.parent),
+        },
+    }
+
+    response = script.run_rna_model_evaluate(
+        "pdb_ts1",
+        config=nested_config,
+    )
+    result = response["result"]["dataset_results"]["pdb_ts1"]
+
+    assert [call["sequence"] for call in calls] == ["ACGU", "ACGU"]
+    assert result["sample_ids"] == ["pdb-0", "pdb-1"]
+    assert result["source_count"] == 3
+    assert result["processed_count"] == 2
+    assert result["sample_limit"] == 2
+    assert result["limit_skipped_count"] == 1
+    assert response["result"]["model_config"]["data_dir"] == str(
+        fixture_path.parent
+    )
+    assert response["result"]["model_config"]["max_samples_per_dataset"] == 2
+
+
+def test_shipped_evaluation_config_normalizes_documented_keys() -> None:
+    script = script_module()
+    shipped_config = json.loads(
+        (ROOT / "configs" / "rna_model_evaluate_config.json").read_text()
+    )
+
+    normalized = script.normalize_evaluation_config(shipped_config)
+
+    assert normalized["model_path"] == (
+        "examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth"
+    )
+    assert normalized["config_path"] == (
+        "examples/models/RNAformer_32M_config_intra_family_finetuned.yml"
+    )
+    assert normalized["data_dir"] == "examples/data"
+    assert normalized["test_sets_file"] == "test_sets.plk"
+    assert normalized["max_samples_per_dataset"] == 100
 
 
 def test_evaluation_all_uses_the_four_official_pdb_sets(

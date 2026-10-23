@@ -17,6 +17,7 @@ Example:
 # Minimal Imports (only essential packages)
 # ==============================================================================
 import argparse
+import numbers
 from pathlib import Path
 from typing import Union, Optional, Dict, Any, List, Tuple
 import json
@@ -49,6 +50,8 @@ DEFAULT_CONFIG = {
     "cycling_steps": 6,
     "confidence_threshold": 0.5,
     "auto_convert_dna": True,
+    "max_samples_per_dataset": None,
+    "test_sets_file": "test_sets.plk",
     "datasets": ["pdb_ts1", "pdb_ts2", "pdb_ts3", "pdb_ts_hard"],
 }
 
@@ -63,6 +66,7 @@ DATASET_SELECTORS = {
 ALL_DATASETS = ["pdb_ts1", "pdb_ts2", "pdb_ts3", "pdb_ts_hard"]
 TEST_SETS_FILENAME = "test_sets.plk"
 OFFICIAL_FIELDS = ("sequence", "pos1id", "pos2id", "is_pdb")
+NESTED_CONFIG_SECTIONS = {"model", "evaluation", "datasets", "metrics", "output"}
 
 # ==============================================================================
 # Inlined Utility Functions (simplified from repo)
@@ -73,6 +77,74 @@ def sequence2index_vector(seq: str):
     A=0, C=1, G=2, U=3, N=4 (unknown)
     """
     return rnaformer_runtime.sequence2index_vector(seq)
+
+
+def validate_sample_limit(value: Any) -> Optional[int]:
+    """Validate an optional nonnegative per-dataset sample limit."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(
+            "max_samples_per_dataset must be a nonnegative integer or null."
+        )
+    limit = int(value)
+    if limit < 0:
+        raise ValueError(
+            "max_samples_per_dataset must be a nonnegative integer or null."
+        )
+    return limit
+
+
+def normalize_evaluation_config(
+    config: Optional[Dict[str, Any]] = None,
+    **overrides: Any,
+) -> Dict[str, Any]:
+    """Normalize documented nested config sections to flat runtime keys."""
+    normalized = dict(DEFAULT_CONFIG)
+    provided = dict(config or {})
+
+    model_config = provided.get("model")
+    if isinstance(model_config, dict):
+        model_mapping = {
+            "path": "model_path",
+            "config_path": "config_path",
+            "device": "device",
+        }
+        for source_key, runtime_key in model_mapping.items():
+            if source_key in model_config:
+                normalized[runtime_key] = model_config[source_key]
+
+    evaluation_config = provided.get("evaluation")
+    if isinstance(evaluation_config, dict):
+        evaluation_mapping = {
+            "cycling_steps": "cycling_steps",
+            "confidence_threshold": "confidence_threshold",
+            "batch_size": "batch_size",
+            "max_samples_per_dataset": "max_samples_per_dataset",
+        }
+        for source_key, runtime_key in evaluation_mapping.items():
+            if source_key in evaluation_config:
+                normalized[runtime_key] = evaluation_config[source_key]
+
+    datasets_config = provided.get("datasets")
+    if isinstance(datasets_config, dict):
+        dataset_mapping = {
+            "test_data_dir": "data_dir",
+            "test_sets_file": "test_sets_file",
+        }
+        for source_key, runtime_key in dataset_mapping.items():
+            if source_key in datasets_config:
+                normalized[runtime_key] = datasets_config[source_key]
+
+    for key, value in provided.items():
+        if key in NESTED_CONFIG_SECTIONS or key.startswith("_"):
+            continue
+        normalized[key] = value
+    normalized.update(overrides)
+    normalized["max_samples_per_dataset"] = validate_sample_limit(
+        normalized.get("max_samples_per_dataset")
+    )
+    return normalized
 
 
 def calculate_metrics(
@@ -191,9 +263,12 @@ def validate_test_sets_fixture(fixture_path: Union[str, Path]) -> Dict[str, Any]
 
 def load_official_test_sets(
     data_dir: Union[str, Path],
+    filename: str = TEST_SETS_FILENAME,
 ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, Any]]:
     """Validate and load the official consolidated test-set pickle."""
-    fixture_path = Path(data_dir).expanduser() / TEST_SETS_FILENAME
+    if not isinstance(filename, str) or Path(filename).name != filename:
+        raise ValueError("test_sets_file must be a plain file name.")
+    fixture_path = Path(data_dir).expanduser() / filename
     fixture_metadata = validate_test_sets_fixture(fixture_path)
     test_sets = pd.read_pickle(fixture_metadata["source_file"])
     if not isinstance(test_sets, dict):
@@ -260,15 +335,16 @@ def build_target_matrix(
     return target
 
 
-def load_evaluation_samples(
+def load_evaluation_dataset(
     selector: str,
     test_sets: Dict[str, pd.DataFrame],
     model_config: Any,
     *,
     source_file: str,
     auto_convert_dna: bool = True,
-) -> List[Dict[str, Any]]:
-    """Convert one official fixture subset into validated evaluation samples."""
+    max_samples_per_dataset: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Convert one official fixture subset and retain exclusion provenance."""
     if selector not in test_sets:
         raise ValueError(
             f"Official test_sets.plk is missing dataset {selector!r}."
@@ -285,14 +361,40 @@ def load_evaluation_samples(
             f"{', '.join(missing_fields)}."
         )
 
+    rnaformer_config = getattr(model_config, "RNAformer", model_config)
+    max_len = getattr(rnaformer_config, "max_len", None)
+    if (
+        isinstance(max_len, bool)
+        or not isinstance(max_len, numbers.Integral)
+        or max_len < 0
+    ):
+        raise ValueError("Model config must define a nonnegative integer max_len.")
+    max_len = int(max_len)
+    sample_limit = validate_sample_limit(max_samples_per_dataset)
+
     samples = []
+    exclusions = []
     for row_index, row in frame.iterrows():
+        source_sequence = _sequence_text(row["sequence"])
+        sample_id = _sample_id(row, row_index)
+        if len(source_sequence) > max_len:
+            exclusions.append(
+                {
+                    "sample_id": sample_id,
+                    "sequence_length": len(source_sequence),
+                    "max_len": max_len,
+                    "reason": (
+                        f"sequence length {len(source_sequence)} exceeds "
+                        f"model max_len {max_len}"
+                    ),
+                }
+            )
+            continue
         sequence = rnaformer_runtime.validate_sequence(
-            _sequence_text(row["sequence"]),
+            source_sequence,
             model_config,
             auto_convert_dna=auto_convert_dna,
         )
-        sample_id = _sample_id(row, row_index)
         samples.append(
             {
                 "sample_id": sample_id,
@@ -308,7 +410,47 @@ def load_evaluation_samples(
                 "source_file": source_file,
             }
         )
-    return samples
+
+    supported_count = len(samples)
+    if sample_limit is None:
+        selected_samples = samples
+    else:
+        selected_samples = samples[:sample_limit]
+    limit_skipped_count = supported_count - len(selected_samples)
+
+    return {
+        "samples": selected_samples,
+        "source_count": len(frame),
+        "supported_count": supported_count,
+        "processed_count": len(selected_samples),
+        "excluded_count": len(exclusions),
+        "excluded_sample_ids": [
+            exclusion["sample_id"] for exclusion in exclusions
+        ],
+        "exclusions": exclusions,
+        "sample_limit": sample_limit,
+        "limit_skipped_count": limit_skipped_count,
+    }
+
+
+def load_evaluation_samples(
+    selector: str,
+    test_sets: Dict[str, pd.DataFrame],
+    model_config: Any,
+    *,
+    source_file: str,
+    auto_convert_dna: bool = True,
+    max_samples_per_dataset: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Return only the selected samples from an official fixture subset."""
+    return load_evaluation_dataset(
+        selector,
+        test_sets,
+        model_config,
+        source_file=source_file,
+        auto_convert_dna=auto_convert_dna,
+        max_samples_per_dataset=max_samples_per_dataset,
+    )["samples"]
 
 
 def aggregate_metrics(
@@ -425,8 +567,8 @@ def run_rna_model_evaluate(
     """
     output_path = resolve_output_path(output_file) if output_file else None
 
-    # Setup
-    config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
+    # Normalize both documented nested config sections and flat overrides.
+    config = normalize_evaluation_config(config, **kwargs)
 
     # Validate runtime parameters before touching model artifacts.
     device = rnaformer_runtime.resolve_device(config.get('device', 'auto'))
@@ -455,14 +597,18 @@ def run_rna_model_evaluate(
         )
 
     model_config = rnaformer_runtime.load_model_config(config_path)
-    test_sets, fixture_metadata = load_official_test_sets(config["data_dir"])
+    test_sets, fixture_metadata = load_official_test_sets(
+        config["data_dir"],
+        filename=config["test_sets_file"],
+    )
     test_data_by_dataset = {
-        selector: load_evaluation_samples(
+        selector: load_evaluation_dataset(
             selector,
             test_sets,
             model_config,
             source_file=fixture_metadata["source_file"],
             auto_convert_dna=bool(config.get("auto_convert_dna", True)),
+            max_samples_per_dataset=config["max_samples_per_dataset"],
         )
         for selector in selectors_to_eval
     }
@@ -489,7 +635,8 @@ def run_rna_model_evaluate(
     for selector in selectors_to_eval:
         print(f"\nEvaluating on {selector} dataset...")
 
-        test_data = test_data_by_dataset[selector]
+        dataset_data = test_data_by_dataset[selector]
+        test_data = dataset_data["samples"]
         print(f"Loaded {len(test_data)} test samples")
 
         # Evaluate each sample
@@ -530,6 +677,7 @@ def run_rna_model_evaluate(
             sample_results.append(metrics)
 
         overall_metrics = aggregate_metrics(sample_results)
+        processed_count = len(sample_results)
         all_results[selector] = {
             "dataset": selector,
             "requested_dataset": input_dataset,
@@ -538,7 +686,15 @@ def run_rna_model_evaluate(
             "fixture_sha256": fixture_metadata["sha256"],
             "overall_metrics": overall_metrics,
             "sample_count": len(test_data),
-            "processed_samples": len(sample_results),
+            "source_count": dataset_data["source_count"],
+            "supported_count": dataset_data["supported_count"],
+            "processed_count": processed_count,
+            "processed_samples": processed_count,
+            "excluded_count": dataset_data["excluded_count"],
+            "excluded_sample_ids": dataset_data["excluded_sample_ids"],
+            "exclusions": dataset_data["exclusions"],
+            "sample_limit": dataset_data["sample_limit"],
+            "limit_skipped_count": dataset_data["limit_skipped_count"],
             "sample_ids": [sample["sample_id"] for sample in test_data],
             "sample_results": sample_results,
         }
@@ -555,6 +711,20 @@ def run_rna_model_evaluate(
         'source_file': fixture_metadata["source_file"],
         'fixture_size_bytes': fixture_metadata["size_bytes"],
         'fixture_sha256': fixture_metadata["sha256"],
+        'source_count': sum(
+            result["source_count"] for result in all_results.values()
+        ),
+        'processed_count': sum(
+            result["processed_count"] for result in all_results.values()
+        ),
+        'excluded_count': sum(
+            result["excluded_count"] for result in all_results.values()
+        ),
+        'excluded_sample_ids': [
+            sample_id
+            for result in all_results.values()
+            for sample_id in result["excluded_sample_ids"]
+        ],
         'device_used': device,
         'model_config': config,
         'decode_strategy': rnaformer_runtime.DECODE_STRATEGY,

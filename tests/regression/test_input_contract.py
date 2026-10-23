@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import math
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -234,64 +236,66 @@ def test_evaluate_rejects_invalid_runtime_parameters_before_model_load(
     assert loaded == []
 
 
-def test_evaluate_rejects_long_sequence_before_model_load(
+def test_production_loader_excludes_oversize_official_rows_using_real_max_len(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = runtime_module()
     script = script_module("rna_model_evaluate")
-    loaded = []
-    sequence = "A" * 501
-    sample = {
-        "sample_id": "too_long",
-        "sequence": sequence,
-        "structure_matrix": np.zeros((len(sequence), len(sequence)), dtype=int),
-        "length": len(sequence),
-        "dataset": "synthetic",
-        "is_pdb": False,
-        "source_file": "test_sets.plk",
-    }
-
-    def fail_if_loaded(*args, **kwargs):
-        loaded.append(True)
-        raise AssertionError("model load should not run")
-
-    monkeypatch.setattr(runtime, "load_model", fail_if_loaded)
-    monkeypatch.setattr(
-        script,
-        "load_official_test_sets",
-        lambda data_dir: (
-            {},
+    manager = importlib.import_module("rna_model_manager")
+    fixture_dir = tmp_path / "data"
+    fixture_dir.mkdir()
+    fixture_path = fixture_dir / "test_sets.plk"
+    frame = pd.DataFrame(
+        [
             {
-                "source_file": "test_sets.plk",
-                "size_bytes": 0,
-                "sha256": "0" * 64,
+                "sequence": list("ACGU"),
+                "pos1id": [],
+                "pos2id": [],
+                "is_pdb": False,
+                "Id": "supported",
             },
-        ),
+            {
+                "sequence": ["A"] * 501,
+                "pos1id": [],
+                "pos2id": [],
+                "is_pdb": False,
+                "Id": "too-long",
+            },
+        ]
+    )
+    pd.to_pickle({"bprna_ts0": frame}, fixture_path)
+    monkeypatch.setitem(
+        manager.DATASETS_INFO["test_sets"],
+        "size_bytes",
+        fixture_path.stat().st_size,
+    )
+    monkeypatch.setitem(
+        manager.DATASETS_INFO["test_sets"],
+        "sha256",
+        hashlib.sha256(fixture_path.read_bytes()).hexdigest(),
+    )
+    model_config = runtime.load_model_config(
+        MODELS / "RNAformer_32M_config_bprna.yml"
     )
 
-    def load_long_sample(
-        selector,
+    test_sets, fixture_metadata = script.load_official_test_sets(fixture_dir)
+    dataset = script.load_evaluation_dataset(
+        "bprna_ts0",
         test_sets,
         model_config,
-        **kwargs,
-    ):
-        runtime.validate_sequence(
-            sample["sequence"],
-            model_config,
-            auto_convert_dna=kwargs.get("auto_convert_dna", True),
-        )
-        return [sample]
+        source_file=fixture_metadata["source_file"],
+    )
 
-    monkeypatch.setattr(script, "load_evaluation_samples", load_long_sample)
-
-    with pytest.raises(ValueError, match="501.*490|490.*501"):
-        script.run_rna_model_evaluate(
-            "synthetic",
-            config=prediction_config(tmp_path),
-        )
-
-    assert loaded == []
+    assert model_config.RNAformer.max_len == 490
+    assert dataset["source_count"] == 2
+    assert [sample["sample_id"] for sample in dataset["samples"]] == [
+        "supported"
+    ]
+    assert dataset["excluded_sample_ids"] == ["too-long"]
+    assert dataset["exclusions"][0]["reason"] == (
+        "sequence length 501 exceeds model max_len 490"
+    )
 
 
 def test_dna_t_is_normalized_when_auto_conversion_is_enabled(
