@@ -220,15 +220,25 @@ class JobManager:
         if job_id in self._running_jobs:
             try:
                 meta_file = resolve_job_file(job_dir, "metadata.json")
-                metadata = self._read_metadata_file(meta_file)
             except PathPolicyError as exc:
                 return {"status": "error", "error": str(exc)}
+
+            try:
+                metadata = self._read_metadata_file(meta_file)
+            except (OSError, ValueError) as exc:
+                logger.warning(f"Could not read metadata for job {job_id}: {exc}")
+                metadata = None
 
             self._running_jobs[job_id].terminate()
             if metadata:
                 metadata["status"] = JobStatus.CANCELLED.value
                 metadata["completed_at"] = datetime.now().isoformat()
-                self._write_metadata_file(meta_file, metadata)
+                try:
+                    self._write_metadata_file(meta_file, metadata)
+                except OSError as exc:
+                    logger.warning(
+                        f"Could not update metadata for cancelled job {job_id}: {exc}"
+                    )
             return {"status": "success", "message": f"Job {job_id} cancelled"}
 
         return {"status": "error", "error": f"Job {job_id} not running"}
@@ -281,7 +291,8 @@ class JobManager:
         """Read metadata from an already confined file path."""
         if meta_file.exists():
             with open(meta_file) as f:
-                return json.load(f)
+                metadata = json.load(f)
+                return metadata if isinstance(metadata, dict) else None
         return None
 
     @staticmethod
