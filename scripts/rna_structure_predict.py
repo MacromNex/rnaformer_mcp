@@ -35,6 +35,7 @@ DEFAULT_CONFIG = {
     "cycling_steps": 6,
     "device": "auto",
     "confidence_threshold": 0.5,
+    "auto_convert_dna": True,
     "default_sequence": "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACCA"
 }
 
@@ -49,8 +50,10 @@ def sequence2index_vector(seq: str):
     return rnaformer_runtime.sequence2index_vector(seq)
 
 
-def validate_rna_sequence(sequence: str) -> bool:
+def validate_rna_sequence(sequence: str, auto_convert_dna: bool = False) -> bool:
     """Validate RNA sequence contains only valid characters."""
+    if auto_convert_dna:
+        sequence = sequence.replace("T", "U").replace("t", "u")
     valid_chars = set('ACGUN')  # Allow N for unknown
     return all(c.upper() in valid_chars for c in sequence)
 
@@ -107,29 +110,20 @@ def run_rna_structure_predict(
     # Setup
     config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
 
-    # Validate input sequence
-    if not validate_rna_sequence(input_sequence):
-        raise ValueError("Invalid characters in sequence. Only A, C, G, U, N are allowed.")
-
-    if len(input_sequence) == 0:
-        raise ValueError("Empty sequence provided.")
-
-    # Determine device
+    # Validate runtime parameters before touching model artifacts.
     device = rnaformer_runtime.resolve_device(config.get('device', 'auto'))
-
-    print(f"Using device: {device}")
-    print(f"Input sequence length: {len(input_sequence)}")
-    print(f"Cycling steps: {config.get('cycling_steps', 6)}")
+    cycling_steps = rnaformer_runtime.validate_cycling_steps(
+        config.get('cycling_steps', 6)
+    )
+    threshold = rnaformer_runtime.validate_threshold(
+        config.get('confidence_threshold', 0.5)
+    )
+    config['cycling_steps'] = cycling_steps
+    config['confidence_threshold'] = threshold
 
     # Check model files exist
     model_path = config['model_path']
     config_path = config['config_path']
-
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            f"Model file not found: {model_path}\n"
-            "To download models, run: bash repo/RNAformer/download_all_models.sh"
-        )
 
     if not os.path.exists(config_path):
         raise FileNotFoundError(
@@ -137,13 +131,29 @@ def run_rna_structure_predict(
             "To download models and configs, run: bash repo/RNAformer/download_all_models.sh"
         )
 
-    cycling_steps = config.get('cycling_steps', 6)
-    threshold = config.get('confidence_threshold', 0.5)
+    model_config = rnaformer_runtime.load_model_config(config_path)
+    input_sequence = rnaformer_runtime.validate_sequence(
+        input_sequence,
+        model_config,
+        auto_convert_dna=bool(config.get('auto_convert_dna', True)),
+    )
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            f"Model file not found: {model_path}\n"
+            "To download models, run: bash repo/RNAformer/download_all_models.sh"
+        )
+
+    print(f"Using device: {device}")
+    print(f"Input sequence length: {len(input_sequence)}")
+    print(f"Cycling steps: {cycling_steps}")
+
     model, model_config, device = rnaformer_runtime.load_model(
         config_path,
         model_path,
         device=device,
         cycling_steps=cycling_steps,
+        config=model_config,
     )
     result = rnaformer_runtime.predict_structure(
         model,
@@ -254,15 +264,15 @@ def main():
 
         # Override with CLI arguments
         cli_overrides = {}
-        if args.model_path:
+        if args.model_path is not None:
             cli_overrides['model_path'] = args.model_path
-        if args.config_path:
+        if args.config_path is not None:
             cli_overrides['config_path'] = args.config_path
-        if args.cycling:
+        if args.cycling is not None:
             cli_overrides['cycling_steps'] = args.cycling
-        if args.device:
+        if args.device is not None:
             cli_overrides['device'] = args.device
-        if args.threshold:
+        if args.threshold is not None:
             cli_overrides['confidence_threshold'] = args.threshold
 
         # Run prediction

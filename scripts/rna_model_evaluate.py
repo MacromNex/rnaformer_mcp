@@ -38,6 +38,7 @@ DEFAULT_CONFIG = {
     "batch_size": 1,
     "cycling_steps": 6,
     "confidence_threshold": 0.5,
+    "auto_convert_dna": True,
     "datasets": ["synthetic", "bprna", "pdb_ts1", "pdb_ts2", "pdb_ts3"]
 }
 
@@ -206,8 +207,16 @@ def run_rna_model_evaluate(
     # Setup
     config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
 
-    # Determine device
+    # Validate runtime parameters before touching model artifacts.
     device = rnaformer_runtime.resolve_device(config.get('device', 'auto'))
+    cycling_steps = rnaformer_runtime.validate_cycling_steps(
+        config.get('cycling_steps', 6)
+    )
+    threshold = rnaformer_runtime.validate_threshold(
+        config.get('confidence_threshold', 0.5)
+    )
+    config['cycling_steps'] = cycling_steps
+    config['confidence_threshold'] = threshold
 
     print(f"Using device: {device}")
     print(f"Evaluating dataset(s): {input_dataset}")
@@ -218,15 +227,8 @@ def run_rna_model_evaluate(
     else:
         datasets_to_eval = [input_dataset]
 
-    # Check model files exist
     model_path = config['model_path']
     config_path = config['config_path']
-
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            f"Model file not found: {model_path}\n"
-            "To download models, run: bash repo/RNAformer/download_all_models.sh"
-        )
 
     if not os.path.exists(config_path):
         raise FileNotFoundError(
@@ -234,13 +236,32 @@ def run_rna_model_evaluate(
             "To download models and configs, run: bash repo/RNAformer/download_all_models.sh"
         )
 
+    model_config = rnaformer_runtime.load_model_config(config_path)
+    test_data_by_dataset = {}
+    for dataset_name in datasets_to_eval:
+        test_data = create_mock_test_data(dataset_name)
+        for sample in test_data:
+            sample['sequence'] = rnaformer_runtime.validate_sequence(
+                sample['sequence'],
+                model_config,
+                auto_convert_dna=bool(config.get('auto_convert_dna', True)),
+            )
+            sample['length'] = len(sample['sequence'])
+        test_data_by_dataset[dataset_name] = test_data
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            f"Model file not found: {model_path}\n"
+            "To download models, run: bash repo/RNAformer/download_all_models.sh"
+        )
+
     print("Loading model...")
-    cycling_steps = config.get('cycling_steps', 6)
-    model, _, device = rnaformer_runtime.load_model(
+    model, model_config, device = rnaformer_runtime.load_model(
         config_path,
         model_path,
         device=device,
         cycling_steps=cycling_steps,
+        config=model_config,
     )
 
     # Evaluation results
@@ -250,8 +271,7 @@ def run_rna_model_evaluate(
     for dataset_name in datasets_to_eval:
         print(f"\nEvaluating on {dataset_name} dataset...")
 
-        # Load test data
-        test_data = create_mock_test_data(dataset_name)
+        test_data = test_data_by_dataset[dataset_name]
         print(f"Loaded {len(test_data)} test samples")
 
         # Evaluate each sample
@@ -267,7 +287,6 @@ def run_rna_model_evaluate(
                 device,
                 cycling_steps=cycling_steps,
             )
-            threshold = config.get('confidence_threshold', 0.5)
             predictions = probabilities > threshold
             pair_analysis = rnaformer_runtime.analyze_probability_matrix(
                 probabilities,
@@ -416,15 +435,15 @@ def main():
 
         # Override with CLI arguments
         cli_overrides = {}
-        if args.model_path:
+        if args.model_path is not None:
             cli_overrides['model_path'] = args.model_path
-        if args.config_path:
+        if args.config_path is not None:
             cli_overrides['config_path'] = args.config_path
-        if args.cycling:
+        if args.cycling is not None:
             cli_overrides['cycling_steps'] = args.cycling
-        if args.device:
+        if args.device is not None:
             cli_overrides['device'] = args.device
-        if args.threshold:
+        if args.threshold is not None:
             cli_overrides['confidence_threshold'] = args.threshold
 
         # Run evaluation
