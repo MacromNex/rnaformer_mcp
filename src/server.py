@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional, List
 import sys
 import json
+import tempfile
 
 # Setup paths
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -23,6 +24,24 @@ from stdio_transport import run_stdio
 
 # Create MCP server
 mcp = FastMCP("RNAformer")
+
+
+def _cleanup_staging_paths(paths: List[Path | str]) -> None:
+    """Remove controller-created batch staging data after submit failure."""
+    resolved_paths = [Path(path) for path in paths]
+    for path in sorted(
+        resolved_paths,
+        key=lambda item: len(item.parts),
+        reverse=True,
+    ):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
 
 # ==============================================================================
 # Job Management Tools (for async operations)
@@ -216,7 +235,7 @@ def submit_model_evaluation(
         - get_job_log(job_id) to see execution logs
     """
     try:
-        output_path = resolve_output_path(output_dir) if output_dir else None
+        output_path = resolve_output_path(output_dir or ".")
     except PathPolicyError as exc:
         return {"status": "error", "error": f"Invalid output_dir: {exc}"}
 
@@ -226,12 +245,13 @@ def submit_model_evaluation(
         script_path=script_path,
         args={
             "input": dataset,
-            "output_dir": str(output_path) if output_path else None,
             "cycling": cycling_steps,
             "threshold": confidence_threshold,
             "device": device
         },
-        job_name=job_name or f"evaluate_{dataset}"
+        job_name=job_name or f"evaluate_{dataset}",
+        output_dir=str(output_path),
+        output_stem="evaluation",
     )
 
 @mcp.tool()
@@ -263,94 +283,38 @@ def submit_batch_rna_prediction(
         Dictionary with job_id for tracking the batch job
     """
     try:
-        if output_dir:
-            resolve_output_path(output_dir)
+        output_path = resolve_output_path(output_dir or ".")
     except PathPolicyError as exc:
         return {"status": "error", "error": f"Invalid output_dir: {exc}"}
 
-    # Create a temporary file with sequences for batch processing
-    import tempfile
-    import os
-
     temp_dir = Path(tempfile.mkdtemp(prefix="rna_batch_"))
-    sequences_file = temp_dir / "sequences.txt"
+    sequences_file = temp_dir / "sequences.fasta"
 
-    # Write sequences to temporary file
     with open(sequences_file, 'w') as f:
         for i, seq in enumerate(sequences):
             f.write(f">sequence_{i+1}\n{seq}\n")
 
-    # Create a batch processing wrapper script
-    batch_script = temp_dir / "batch_predict.py"
-    batch_script_content = f'''#!/usr/bin/env python3
-"""Batch processing wrapper for RNA structure prediction."""
-import sys
-import json
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "scripts"))
-from rna_structure_predict import run_rna_structure_predict
-
-def main():
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--sequences_file", required=True)
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--cycling", type=int, default=6)
-    parser.add_argument("--threshold", type=float, default=0.5)
-    parser.add_argument("--device", default="auto")
-    args = parser.parse_args()
-
-    # Read sequences
-    sequences = []
-    with open(args.sequences_file) as f:
-        seq = ""
-        for line in f:
-            line = line.strip()
-            if line.startswith(">"):
-                if seq:
-                    sequences.append(seq)
-                seq = ""
-            else:
-                seq += line
-        if seq:
-            sequences.append(seq)
-
-    # Process each sequence
-    results = []
-    for i, sequence in enumerate(sequences):
-        try:
-            result = run_rna_structure_predict(
-                input_sequence=sequence,
-                cycling_steps=args.cycling,
-                confidence_threshold=args.threshold,
-                device=args.device
-            )
-            results.append({{"sequence_id": i+1, "success": True, **result}})
-        except Exception as e:
-            results.append({{"sequence_id": i+1, "success": False, "error": str(e)}})
-
-    # Save results
-    with open(args.output, 'w') as f:
-        json.dump({{"batch_results": results, "total_sequences": len(sequences)}}, f, indent=2)
-
-if __name__ == "__main__":
-    main()
-'''
-
-    with open(batch_script, 'w') as f:
-        f.write(batch_script_content)
-
-    return job_manager.submit_job(
-        script_path=str(batch_script),
-        args={
-            "sequences_file": str(sequences_file),
-            "cycling": cycling_steps,
-            "threshold": confidence_threshold,
-            "device": device
-        },
-        job_name=job_name or f"batch_{len(sequences)}_sequences"
-    )
+    cleanup_paths = [str(sequences_file), str(temp_dir)]
+    try:
+        response = job_manager.submit_job(
+            script_path=str(SCRIPTS_DIR / "batch_rna_predict.py"),
+            args={
+                "sequences_file": str(sequences_file),
+                "cycling": cycling_steps,
+                "threshold": confidence_threshold,
+                "device": device
+            },
+            job_name=job_name or f"batch_{len(sequences)}_sequences",
+            output_dir=str(output_path),
+            output_stem="batch",
+            cleanup_paths=cleanup_paths,
+        )
+    except Exception as exc:
+        _cleanup_staging_paths(cleanup_paths)
+        return {"status": "error", "error": f"Could not submit batch job: {exc}"}
+    if response.get("status") != "submitted":
+        _cleanup_staging_paths(cleanup_paths)
+    return response
 
 # ==============================================================================
 # Entry Point

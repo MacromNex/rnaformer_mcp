@@ -2,8 +2,11 @@
 
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -77,7 +80,11 @@ class JobManager:
         self,
         script_path: str,
         args: Dict[str, Any],
-        job_name: str = None
+        job_name: str = None,
+        *,
+        output_dir: Optional[Path] = None,
+        output_stem: Optional[str] = None,
+        cleanup_paths: Optional[list[Path | str]] = None,
     ) -> Dict[str, Any]:
         """Submit a new job for background execution.
 
@@ -85,12 +92,22 @@ class JobManager:
             script_path: Path to the script to run
             args: Arguments to pass to the script
             job_name: Optional name for the job
+            output_dir: Optional directory for the published job output
+            output_stem: Optional filename prefix for the published output
+            cleanup_paths: Controller-created files/directories to remove after
+                the job reaches a terminal state
 
         Returns:
             Dict with job_id and status
         """
+        absolute_script_path = str(Path(script_path).expanduser().resolve())
+        staged_paths = [
+            str(Path(path).expanduser().absolute()) for path in cleanup_paths or []
+        ]
+
         with self._state_lock:
             if self._shutting_down:
+                self._cleanup_staging_paths(staged_paths)
                 return {
                     "status": "error",
                     "error": "Job manager is shutting down",
@@ -99,13 +116,20 @@ class JobManager:
             job_id = str(uuid.uuid4())[:8]
             job_dir = self.jobs_dir / job_id
             job_dir.mkdir(parents=True, exist_ok=True)
+            published_output_file = None
+            resolved_output_dir = None
+            if output_dir is not None:
+                resolved_output_dir = Path(output_dir).expanduser().resolve()
+                resolved_output_dir.mkdir(parents=True, exist_ok=True)
+                stem = self._safe_output_stem(output_stem or job_name or "job")
+                published_output_file = resolved_output_dir / f"{stem}_{job_id}.json"
 
             # Registration stays under the lifecycle lock so shutdown observes
             # either a fully registered job or no job at all.
             metadata = {
                 "job_id": job_id,
                 "job_name": job_name or f"job_{job_id}",
-                "script": script_path,
+                "script": absolute_script_path,
                 "args": args,
                 "status": JobStatus.PENDING.value,
                 "submitted_at": datetime.now().isoformat(),
@@ -117,12 +141,24 @@ class JobManager:
                 "process_group_pid": None,
                 "process_group_identity": None,
                 "cancel_requested": False,
+                "output_dir": (
+                    str(resolved_output_dir) if resolved_output_dir else None
+                ),
+                "output_file": (
+                    str(published_output_file) if published_output_file else None
+                ),
+                "staging_paths": staged_paths,
             }
 
             self._save_metadata(job_id, metadata)
-            self._start_job(job_id, script_path, args, job_dir)
+            self._start_job(
+                job_id,
+                absolute_script_path,
+                args,
+                job_dir,
+            )
 
-            return {
+            response = {
                 "status": "submitted",
                 "job_id": job_id,
                 "message": (
@@ -130,6 +166,9 @@ class JobManager:
                     "to check progress."
                 ),
             }
+            if published_output_file is not None:
+                response["output_file"] = str(published_output_file)
+            return response
 
     def _start_job(self, job_id: str, script_path: str, args: Dict, job_dir: Path):
         """Start job execution in background thread."""
@@ -137,10 +176,11 @@ class JobManager:
             process = None
             try:
                 if not self._begin_job(job_id):
+                    self._cleanup_staging(job_id)
                     return
 
                 # Build command
-                cmd = ["python", script_path]
+                cmd = [sys.executable, script_path]
                 for key, value in args.items():
                     if value is not None:
                         if isinstance(value, list):
@@ -166,6 +206,7 @@ class JobManager:
                         Path(script_path).parent.parent,
                     )
                     if process is None:
+                        self._cleanup_staging(job_id)
                         return
 
                     if self._is_cancel_requested(job_id):
@@ -175,14 +216,27 @@ class JobManager:
                         if not terminated:
                             self._record_cancel_failure(job_id, error)
                     process.wait()
-                    self._finalize_job(job_id, process.returncode)
+                    publish_error = None
+                    try:
+                        self._publish_job_output(job_id, process.returncode)
+                    except Exception as exc:
+                        publish_error = f"Could not publish job output: {exc}"
+                        logger.error(f"Job {job_id}: {publish_error}")
+                    self._cleanup_staging(job_id)
+                    self._finalize_job(
+                        job_id,
+                        process.returncode,
+                        error=publish_error,
+                    )
             except Exception as e:
                 logger.error(f"Job {job_id} failed: {e}")
+                self._cleanup_staging(job_id)
                 self._finalize_job(job_id, None, error=str(e))
             finally:
                 if process is not None and process.poll() is None:
                     self._terminate_process_group(process)
                 self._cleanup_worker(job_id)
+                self._cleanup_staging(job_id)
 
         thread = threading.Thread(target=run_job, daemon=True)
         with self._state_lock:
@@ -280,6 +334,71 @@ class JobManager:
                 raise
             return process
 
+    @staticmethod
+    def _safe_output_stem(value: str) -> str:
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_")
+        return (stem[:64] or "job")
+
+    def _publish_job_output(
+        self,
+        job_id: str,
+        returncode: Optional[int],
+    ) -> None:
+        """Copy the job-private output to its requested public destination."""
+        metadata = self._load_metadata(job_id)
+        if not metadata:
+            return
+
+        destination_value = metadata.get("output_file")
+        if not destination_value:
+            return
+
+        job_dir = resolve_job_directory(self.jobs_dir, job_id)
+        source = resolve_job_file(job_dir, "output.json")
+        if not source.exists():
+            if returncode == 0:
+                raise FileNotFoundError("Job output file was not created")
+            return
+
+        destination = Path(destination_value)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(
+            f".{destination.name}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            shutil.copyfile(source, temporary)
+            os.replace(temporary, destination)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _cleanup_staging(self, job_id: str) -> None:
+        """Remove controller-owned staging paths after a terminal job."""
+        try:
+            metadata = self._load_metadata(job_id) or {}
+        except Exception as exc:
+            logger.warning(f"Could not load staging paths for job {job_id}: {exc}")
+            return
+        self._cleanup_staging_paths(metadata.get("staging_paths") or [])
+
+    @staticmethod
+    def _cleanup_staging_paths(staging_paths: list[str]) -> None:
+        for path_value in sorted(
+            staging_paths,
+            key=lambda item: len(Path(item).parts),
+            reverse=True,
+        ):
+            path = Path(path_value)
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    path.rmdir()
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(f"Could not remove staging path {path}: {exc}")
+
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
         """Get status of a submitted job."""
         try:
@@ -299,6 +418,8 @@ class JobManager:
             "started_at": metadata.get("started_at"),
             "completed_at": metadata.get("completed_at")
         }
+        if metadata.get("output_file"):
+            result["output_file"] = metadata["output_file"]
 
         if metadata["status"] == JobStatus.FAILED.value:
             result["error"] = metadata.get("error")
@@ -317,10 +438,13 @@ class JobManager:
             return {"status": "error", "error": f"Job {job_id} not found"}
 
         if metadata["status"] != JobStatus.COMPLETED.value:
-            return {
+            response = {
                 "status": "error",
                 "error": f"Job not completed. Current status: {metadata['status']}"
             }
+            if metadata.get("output_file"):
+                response["output_file"] = metadata["output_file"]
+            return response
 
         # Load output
         try:
@@ -331,7 +455,10 @@ class JobManager:
         if output_file.exists():
             with open(output_file) as f:
                 result = json.load(f)
-            return {"status": "success", "result": result}
+            response = {"status": "success", "result": result}
+            if metadata.get("output_file"):
+                response["output_file"] = metadata["output_file"]
+            return response
         else:
             return {"status": "error", "error": "Output file not found"}
 
