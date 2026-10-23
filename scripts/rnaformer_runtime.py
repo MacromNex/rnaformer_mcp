@@ -147,26 +147,27 @@ def compute_probability_matrix(
             f"Expected batched 4D logits, got shape {tuple(logits.shape)}"
         )
 
-    pair_probabilities = torch.sigmoid(logits[0, :, :, -1].float())
-    canonical = torch.maximum(
-        pair_probabilities,
-        pair_probabilities.transpose(0, 1),
-    )
-
     if pair_mask.ndim > 2:
         if pair_mask.shape[0] != 1:
             raise ValueError(
                 f"Expected one pair mask, got shape {tuple(pair_mask.shape)}"
             )
         pair_mask = pair_mask[0]
-    if pair_mask.shape != canonical.shape:
+    pair_probabilities = torch.sigmoid(logits[0, :, :, -1].float())
+    if pair_mask.shape != pair_probabilities.shape:
         raise ValueError(
             "Pair mask shape "
             f"{tuple(pair_mask.shape)} does not match probabilities "
-            f"{tuple(canonical.shape)}"
+            f"{tuple(pair_probabilities.shape)}"
         )
 
-    canonical = canonical.masked_fill(pair_mask.to(dtype=torch.bool), 0.0)
+    pair_mask = pair_mask.to(dtype=torch.bool)
+    invalid_pair_mask = pair_mask | pair_mask.transpose(0, 1)
+    pair_probabilities = pair_probabilities.masked_fill(invalid_pair_mask, 0.0)
+    canonical = torch.maximum(
+        pair_probabilities,
+        pair_probabilities.transpose(0, 1),
+    )
     canonical.fill_diagonal_(0.0)
     return canonical
 

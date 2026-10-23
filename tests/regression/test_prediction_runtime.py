@@ -183,6 +183,22 @@ def test_canonical_probability_matrix_uses_last_channel_and_pair_mask() -> None:
     assert confidence_scores == pytest.approx([expected.item()])
 
 
+def test_asymmetric_pair_mask_is_applied_to_both_orientations() -> None:
+    runtime = runtime_module()
+    logits = torch.full((1, 4, 4, 2), -8.0)
+    logits[0, 1, 3, 1] = 4.0
+    logits[0, 3, 1, 1] = 4.0
+
+    pair_mask = torch.zeros((1, 4, 4), dtype=torch.bool)
+    pair_mask[0, 1, 3] = True
+
+    probabilities = runtime.compute_probability_matrix(logits, pair_mask)
+
+    assert probabilities[1, 3].item() == 0.0
+    assert probabilities[3, 1].item() == 0.0
+    assert runtime.extract_matrix_pairs(probabilities, threshold=0.9) == ([], [])
+
+
 def test_decoder_greedily_rejects_duplicate_bases_and_crossings() -> None:
     runtime = runtime_module()
     pairs = [(0, 4), (1, 5), (2, 3), (4, 6), (1, 4), (7, 8)]
@@ -211,7 +227,7 @@ def test_decoder_breaks_equal_confidence_ties_by_pair_indices() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_biophysical_script_prediction_matches_upstream_on_cuda() -> None:
-    runtime_module()
+    runtime = runtime_module()
     script = importlib.import_module("rna_structure_predict")
     config_path, weights_path = model_paths("biophysical")
 
@@ -222,6 +238,8 @@ def test_biophysical_script_prediction_matches_upstream_on_cuda() -> None:
         cycling_steps=6,
     )
     upstream_probs = upstream_probabilities(upstream_model, SEQUENCE, "cuda")
+    canonical_upstream = np.maximum(upstream_probs, upstream_probs.T)
+    np.fill_diagonal(canonical_upstream, 0.0)
     expected_pairs, expected_scores = canonical_pairs(upstream_probs, 0.5)
     del upstream_model
 
@@ -248,6 +266,25 @@ def test_biophysical_script_prediction_matches_upstream_on_cuda() -> None:
     assert response["metadata"]["raw_total_pairs"] == len(expected_pairs)
     assert response["metadata"]["decode_strategy"] == "greedy_noncrossing"
     assert response["metadata"]["cycling_applied"] == 6
+
+    runtime_model, _, runtime_device = runtime.load_model(
+        config_path,
+        weights_path,
+        device="cuda",
+        cycling_steps=6,
+    )
+    runtime_matrix = runtime.predict_probability_matrix(
+        runtime_model,
+        SEQUENCE,
+        runtime_device,
+        cycling_steps=6,
+    )
+    np.testing.assert_allclose(
+        runtime_matrix,
+        canonical_upstream,
+        rtol=1e-6,
+        atol=1e-7,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
