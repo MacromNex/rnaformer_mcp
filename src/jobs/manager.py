@@ -223,19 +223,19 @@ class JobManager:
             except PathPolicyError as exc:
                 return {"status": "error", "error": str(exc)}
 
+            self._running_jobs[job_id].terminate()
             try:
                 metadata = self._read_metadata_file(meta_file)
-            except (OSError, ValueError) as exc:
+            except Exception as exc:
                 logger.warning(f"Could not read metadata for job {job_id}: {exc}")
                 metadata = None
 
-            self._running_jobs[job_id].terminate()
             if metadata:
                 metadata["status"] = JobStatus.CANCELLED.value
                 metadata["completed_at"] = datetime.now().isoformat()
                 try:
                     self._write_metadata_file(meta_file, metadata)
-                except OSError as exc:
+                except Exception as exc:
                     logger.warning(
                         f"Could not update metadata for cancelled job {job_id}: {exc}"
                     )

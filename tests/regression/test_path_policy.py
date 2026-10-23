@@ -422,6 +422,34 @@ def test_cancel_terminates_with_malformed_metadata_without_rewriting(
     assert metadata_file.read_text() == '{"status": '
 
 
+def test_cancel_terminates_with_recursive_metadata_without_rewriting(
+    tmp_path: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    class FakeProcess:
+        terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "abcdef12"
+    job_dir.mkdir(parents=True)
+    metadata_file = job_dir / "metadata.json"
+    recursive_json = "[" * 2000 + "0" + "]" * 2000
+    metadata_file.write_text(recursive_json)
+    manager = JobManager(jobs_dir)
+    process = FakeProcess()
+    manager._running_jobs["abcdef12"] = process
+
+    response = manager.cancel_job("abcdef12")
+
+    assert response["status"] == "success"
+    assert process.terminated is True
+    assert metadata_file.read_text() == recursive_json
+
+
 def test_internal_job_output_path_is_trusted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
