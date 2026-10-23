@@ -19,6 +19,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 from jobs.manager import job_manager
 from path_policy import PathPolicyError, resolve_output_path
 from loguru import logger
+from stdio_transport import run_stdio
 
 # Create MCP server
 mcp = FastMCP("RNAformer")
@@ -355,5 +356,11 @@ if __name__ == "__main__":
 # Entry Point
 # ==============================================================================
 
+
+def main() -> None:
+    """Run the MCP server and tear down owned job process groups on exit."""
+    run_stdio(mcp, shutdown=job_manager.shutdown)
+
+
 if __name__ == "__main__":
-    mcp.run()
+    main()

@@ -1,13 +1,15 @@
 """Job management for long-running tasks."""
 
-import uuid
 import json
 import os
+import signal
 import subprocess
 import threading
+import time
+import uuid
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 from enum import Enum
 from loguru import logger
 from path_policy import (
@@ -17,6 +19,21 @@ from path_policy import (
     resolve_job_file,
 )
 
+
+DEFAULT_TERMINATION_GRACE_SECONDS = 2.0
+DEFAULT_TERMINATION_KILL_WAIT_SECONDS = 2.0
+PROCESS_POLL_INTERVAL_SECONDS = 0.02
+TERMINAL_JOB_STATUSES = {
+    "completed",
+    "failed",
+    "cancelled",
+}
+ACTIVE_JOB_STATUSES = {
+    "pending",
+    "running",
+}
+
+
 class JobStatus(Enum):
     PENDING = "pending"
     RUNNING = "running"
@@ -24,13 +41,36 @@ class JobStatus(Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
 
+
 class JobManager:
     """Manages asynchronous job execution."""
 
-    def __init__(self, jobs_dir: Path = None):
+    def __init__(
+        self,
+        jobs_dir: Path = None,
+        termination_grace_seconds: float = DEFAULT_TERMINATION_GRACE_SECONDS,
+        termination_kill_wait_seconds: float = (
+            DEFAULT_TERMINATION_KILL_WAIT_SECONDS
+        ),
+    ):
         self.jobs_dir = jobs_dir or Path(__file__).parent.parent.parent / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.termination_grace_seconds = max(
+            0.0,
+            float(termination_grace_seconds),
+        )
+        self.termination_kill_wait_seconds = max(
+            0.0,
+            float(termination_kill_wait_seconds),
+        )
+        self._state_lock = threading.RLock()
         self._running_jobs: Dict[str, subprocess.Popen] = {}
+        self._job_threads: Dict[str, threading.Thread] = {}
+        self._cancel_requested: set[str] = set()
+        self._cancel_failures: Dict[str, str] = {}
+        self._shutdown_requested: set[str] = set()
+        self._shutting_down = False
+        self._reconcile_stale_jobs()
 
     def submit_job(
         self,
@@ -48,6 +88,13 @@ class JobManager:
         Returns:
             Dict with job_id and status
         """
+        with self._state_lock:
+            if self._shutting_down:
+                return {
+                    "status": "error",
+                    "error": "Job manager is shutting down",
+                }
+
         job_id = str(uuid.uuid4())[:8]
         job_dir = self.jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -62,7 +109,10 @@ class JobManager:
             "submitted_at": datetime.now().isoformat(),
             "started_at": None,
             "completed_at": None,
-            "error": None
+            "error": None,
+            "owner_pid": os.getpid(),
+            "process_group_pid": None,
+            "cancel_requested": False,
         }
 
         self._save_metadata(job_id, metadata)
@@ -79,12 +129,11 @@ class JobManager:
     def _start_job(self, job_id: str, script_path: str, args: Dict, job_dir: Path):
         """Start job execution in background thread."""
         def run_job():
-            metadata = self._load_metadata(job_id)
-            metadata["status"] = JobStatus.RUNNING.value
-            metadata["started_at"] = datetime.now().isoformat()
-            self._save_metadata(job_id, metadata)
-
+            process = None
             try:
+                if not self._begin_job(job_id):
+                    return
+
                 # Build command
                 cmd = ["python", script_path]
                 for key, value in args.items():
@@ -104,35 +153,121 @@ class JobManager:
                 job_environment = os.environ.copy()
                 job_environment[INTERNAL_OUTPUT_ROOT_ENV] = str(job_dir.resolve())
                 with open(log_file, 'w') as log:
-                    process = subprocess.Popen(
+                    process = self._spawn_job(
+                        job_id,
                         cmd,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        cwd=str(Path(script_path).parent.parent),
-                        env=job_environment,
+                        log,
+                        job_environment,
+                        Path(script_path).parent.parent,
                     )
-                    self._running_jobs[job_id] = process
+                    if process is None:
+                        return
+
+                    if self._is_cancel_requested(job_id):
+                        terminated, error = self._terminate_process_group(
+                            process,
+                        )
+                        if not terminated:
+                            self._record_cancel_failure(job_id, error)
                     process.wait()
-
-                # Update status
-                if process.returncode == 0:
-                    metadata["status"] = JobStatus.COMPLETED.value
-                else:
-                    metadata["status"] = JobStatus.FAILED.value
-                    metadata["error"] = f"Process exited with code {process.returncode}"
-
+                    self._finalize_job(job_id, process.returncode)
             except Exception as e:
-                metadata["status"] = JobStatus.FAILED.value
-                metadata["error"] = str(e)
                 logger.error(f"Job {job_id} failed: {e}")
-
+                self._finalize_job(job_id, None, error=str(e))
             finally:
-                metadata["completed_at"] = datetime.now().isoformat()
-                self._save_metadata(job_id, metadata)
-                self._running_jobs.pop(job_id, None)
+                if process is not None and process.poll() is None:
+                    self._terminate_process_group(process)
+                self._cleanup_worker(job_id)
 
         thread = threading.Thread(target=run_job, daemon=True)
-        thread.start()
+        with self._state_lock:
+            self._job_threads[job_id] = thread
+        try:
+            thread.start()
+        except Exception:
+            with self._state_lock:
+                self._job_threads.pop(job_id, None)
+            raise
+
+    def _begin_job(self, job_id: str) -> bool:
+        """Move a pending job to running unless it was cancelled first."""
+        with self._state_lock:
+            metadata = self._load_metadata(job_id)
+            if not metadata:
+                return False
+
+            cancel_requested = (
+                job_id in self._cancel_requested
+                or bool(metadata.get("cancel_requested"))
+            )
+            if cancel_requested:
+                metadata["cancel_requested"] = True
+                metadata["status"] = JobStatus.CANCELLED.value
+                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["error"] = None
+                self._save_metadata(job_id, metadata)
+                return False
+
+            if self._shutting_down or job_id in self._shutdown_requested:
+                metadata["status"] = JobStatus.FAILED.value
+                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["error"] = "Job interrupted by manager shutdown"
+                self._save_metadata(job_id, metadata)
+                return False
+
+            metadata["status"] = JobStatus.RUNNING.value
+            metadata["started_at"] = datetime.now().isoformat()
+            metadata["owner_pid"] = os.getpid()
+            self._save_metadata(job_id, metadata)
+            return True
+
+    def _spawn_job(
+        self,
+        job_id: str,
+        cmd: list[str],
+        log,
+        job_environment: Dict[str, str],
+        cwd: Path,
+    ) -> Optional[subprocess.Popen]:
+        """Spawn a job process group and persist its process-group PID."""
+        popen_options: Dict[str, Any] = {}
+        if os.name == "posix":
+            popen_options["start_new_session"] = True
+
+        with self._state_lock:
+            if self._shutting_down or job_id in self._shutdown_requested:
+                self._mark_shutdown_interrupted(job_id)
+                return None
+            if (
+                job_id in self._cancel_requested
+                or self._metadata_cancel_requested(job_id)
+            ):
+                self._mark_cancelled(job_id)
+                return None
+
+            process = subprocess.Popen(
+                cmd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=str(cwd),
+                env=job_environment,
+                **popen_options,
+            )
+
+            try:
+                self._running_jobs[job_id] = process
+                metadata = self._load_metadata(job_id)
+                if metadata is None:
+                    metadata = {}
+                metadata["process_group_pid"] = process.pid
+                metadata["owner_pid"] = os.getpid()
+                metadata["cancel_requested"] = False
+                self._save_metadata(job_id, metadata)
+            except Exception:
+                self._running_jobs.pop(job_id, None)
+                self._terminate_process_group(process)
+                raise
+            return process
 
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
         """Get status of a submitted job."""
@@ -214,16 +349,18 @@ class JobManager:
         """Cancel a running job."""
         try:
             job_dir = resolve_job_directory(self.jobs_dir, job_id)
+            meta_file = resolve_job_file(job_dir, "metadata.json")
         except PathPolicyError as exc:
             return {"status": "error", "error": str(exc)}
 
-        if job_id in self._running_jobs:
-            try:
-                meta_file = resolve_job_file(job_dir, "metadata.json")
-            except PathPolicyError as exc:
-                return {"status": "error", "error": str(exc)}
+        with self._state_lock:
+            process = self._running_jobs.get(job_id)
+            thread = self._job_threads.get(job_id)
+            if process is None and thread is None:
+                return {"status": "error", "error": f"Job {job_id} not running"}
 
-            self._running_jobs[job_id].terminate()
+            self._cancel_requested.add(job_id)
+            self._cancel_failures.pop(job_id, None)
             try:
                 metadata = self._read_metadata_file(meta_file)
             except Exception as exc:
@@ -231,17 +368,456 @@ class JobManager:
                 metadata = None
 
             if metadata:
+                metadata["cancel_requested"] = True
                 metadata["status"] = JobStatus.CANCELLED.value
                 metadata["completed_at"] = datetime.now().isoformat()
+                metadata["error"] = None
                 try:
                     self._write_metadata_file(meta_file, metadata)
                 except Exception as exc:
                     logger.warning(
                         f"Could not update metadata for cancelled job {job_id}: {exc}"
                     )
+
+        if process is not None:
+            terminated, termination_error = self._terminate_process_group(process)
+            if not terminated:
+                self._record_cancel_failure(job_id, termination_error)
+                return {
+                    "status": "error",
+                    "error": (
+                        f"Could not terminate process group for job {job_id}: "
+                        f"{termination_error}"
+                    ),
+                }
+            self._mark_cancelled(job_id)
             return {"status": "success", "message": f"Job {job_id} cancelled"}
 
-        return {"status": "error", "error": f"Job {job_id} not running"}
+        # Cancellation can win before the worker has spawned its process.
+        # Wait for the worker to observe the request and finish its terminal write.
+        wait_seconds = (
+            self.termination_grace_seconds
+            + self.termination_kill_wait_seconds
+            + 1.0
+        )
+        thread.join(timeout=wait_seconds)
+        if thread.is_alive():
+            error = "Cancellation timed out before the job process group exited"
+            self._record_cancel_failure(job_id, error)
+            return {"status": "error", "error": error}
+        if job_id in self._cancel_failures:
+            return {
+                "status": "error",
+                "error": self._cancel_failures[job_id],
+            }
+        self._mark_cancelled(job_id)
+        return {"status": "success", "message": f"Job {job_id} cancelled"}
+
+    def shutdown(self) -> Dict[str, Any]:
+        """Terminate all managed process groups and wait for workers."""
+        with self._state_lock:
+            self._shutting_down = True
+            running_jobs = list(self._running_jobs.items())
+            threads = list(self._job_threads.items())
+            for job_id, _ in running_jobs:
+                self._shutdown_requested.add(job_id)
+                self._mark_shutdown_interrupted(job_id)
+            for job_id, _ in threads:
+                self._shutdown_requested.add(job_id)
+                if job_id not in self._running_jobs:
+                    self._mark_shutdown_interrupted(job_id)
+
+        terminated_job_ids: list[str] = []
+        errors: Dict[str, str] = {}
+        for job_id, process in running_jobs:
+            terminated, error = self._terminate_process_group(process)
+            if terminated:
+                terminated_job_ids.append(job_id)
+            else:
+                errors[job_id] = error or "process group did not exit"
+
+        deadline = (
+            time.monotonic()
+            + self.termination_grace_seconds
+            + self.termination_kill_wait_seconds
+            + 1.0
+        )
+        for job_id, thread in threads:
+            if thread is threading.current_thread():
+                continue
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                errors[job_id] = "job worker did not stop during shutdown"
+
+        with self._state_lock:
+            for job_id, _ in threads:
+                self._mark_shutdown_interrupted(job_id)
+                self._job_threads.pop(job_id, None)
+
+        if errors:
+            return {
+                "status": "error",
+                "terminated_job_ids": terminated_job_ids,
+                "errors": errors,
+            }
+        return {
+            "status": "success",
+            "terminated_job_ids": terminated_job_ids,
+            "errors": {},
+        }
+
+    def _finalize_job(
+        self,
+        job_id: str,
+        returncode: Optional[int],
+        error: Optional[str] = None,
+    ) -> None:
+        """Write one terminal state without overwriting cancellation/shutdown."""
+        with self._state_lock:
+            try:
+                metadata = self._load_metadata(job_id) or {}
+            except Exception as exc:
+                logger.warning(f"Could not finalize metadata for job {job_id}: {exc}")
+                metadata = None
+
+            if metadata is not None:
+                cancel_requested = (
+                    job_id in self._cancel_requested
+                    or bool(metadata.get("cancel_requested"))
+                )
+                if job_id in self._cancel_failures:
+                    metadata["status"] = JobStatus.FAILED.value
+                    metadata["error"] = self._cancel_failures[job_id]
+                elif cancel_requested:
+                    metadata["cancel_requested"] = True
+                    metadata["status"] = JobStatus.CANCELLED.value
+                    metadata["error"] = None
+                elif job_id in self._shutdown_requested or self._shutting_down:
+                    metadata["status"] = JobStatus.FAILED.value
+                    metadata["error"] = "Job interrupted by manager shutdown"
+                elif error is not None:
+                    metadata["status"] = JobStatus.FAILED.value
+                    metadata["error"] = error
+                elif returncode == 0:
+                    metadata["status"] = JobStatus.COMPLETED.value
+                    metadata["error"] = None
+                else:
+                    metadata["status"] = JobStatus.FAILED.value
+                    metadata["error"] = f"Process exited with code {returncode}"
+
+                metadata["completed_at"] = datetime.now().isoformat()
+                try:
+                    self._save_metadata(job_id, metadata)
+                except Exception as exc:
+                    logger.warning(
+                        f"Could not save final metadata for job {job_id}: {exc}"
+                    )
+
+            self._running_jobs.pop(job_id, None)
+            if self._job_threads.get(job_id) is threading.current_thread():
+                self._job_threads.pop(job_id, None)
+            self._cancel_requested.discard(job_id)
+            self._cancel_failures.pop(job_id, None)
+
+    def _cleanup_worker(self, job_id: str) -> None:
+        """Remove the current worker from the in-memory lifecycle maps."""
+        with self._state_lock:
+            if self._job_threads.get(job_id) is threading.current_thread():
+                self._job_threads.pop(job_id, None)
+                self._cancel_requested.discard(job_id)
+                self._cancel_failures.pop(job_id, None)
+
+    def _mark_cancelled(self, job_id: str) -> None:
+        """Persist cancellation after the process group has exited."""
+        with self._state_lock:
+            try:
+                metadata = self._load_metadata(job_id)
+            except Exception as exc:
+                logger.warning(f"Could not mark job {job_id} cancelled: {exc}")
+                return
+            if not metadata:
+                return
+            metadata["cancel_requested"] = True
+            metadata["status"] = JobStatus.CANCELLED.value
+            metadata["completed_at"] = datetime.now().isoformat()
+            metadata["error"] = None
+            try:
+                self._save_metadata(job_id, metadata)
+            except Exception as exc:
+                logger.warning(f"Could not mark job {job_id} cancelled: {exc}")
+
+    def _mark_shutdown_interrupted(self, job_id: str) -> None:
+        """Persist shutdown interruption without extending terminal timestamps."""
+        with self._state_lock:
+            try:
+                metadata = self._load_metadata(job_id)
+            except Exception as exc:
+                logger.warning(
+                    f"Could not mark job {job_id} interrupted: {exc}"
+                )
+                return
+            if not metadata or metadata.get("status") in TERMINAL_JOB_STATUSES:
+                return
+            metadata["status"] = JobStatus.FAILED.value
+            metadata["completed_at"] = datetime.now().isoformat()
+            metadata["error"] = "Job interrupted by manager shutdown"
+            try:
+                self._save_metadata(job_id, metadata)
+            except Exception as exc:
+                logger.warning(f"Could not mark job {job_id} interrupted: {exc}")
+
+    def _is_cancel_requested(self, job_id: str) -> bool:
+        with self._state_lock:
+            if job_id in self._cancel_requested:
+                return True
+            return self._metadata_cancel_requested(job_id)
+
+    def _metadata_cancel_requested(self, job_id: str) -> bool:
+        metadata = self._load_metadata(job_id) or {}
+        return bool(metadata.get("cancel_requested"))
+
+    def _record_cancel_failure(self, job_id: str, error: Optional[str]) -> None:
+        message = error or "Could not terminate the job process group"
+        with self._state_lock:
+            self._cancel_failures[job_id] = message
+            try:
+                metadata = self._load_metadata(job_id)
+            except Exception:
+                metadata = None
+            if metadata:
+                metadata["status"] = JobStatus.FAILED.value
+                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["error"] = message
+                try:
+                    self._save_metadata(job_id, metadata)
+                except Exception:
+                    pass
+
+    def _terminate_process_group(
+        self,
+        process: subprocess.Popen,
+        process_group_pid: Optional[int] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Terminate a process group with SIGTERM, then SIGKILL on timeout."""
+        group_pid = process_group_pid
+        if group_pid is None:
+            group_pid = getattr(process, "pid", None)
+
+        if os.name == "posix" and group_pid is not None:
+            try:
+                group_pid = int(group_pid)
+            except (TypeError, ValueError):
+                return False, f"Invalid process group PID: {group_pid!r}"
+            return self._terminate_posix_group(group_pid, process)
+
+        return self._terminate_process_handle(process)
+
+    def _terminate_posix_group(
+        self,
+        process_group_pid: int,
+        process: Optional[subprocess.Popen],
+    ) -> Tuple[bool, Optional[str]]:
+        if process_group_pid <= 1:
+            return False, f"Refusing to signal process group {process_group_pid}"
+        if process_group_pid == os.getpgrp():
+            return False, (
+                f"Refusing to signal the manager's own process group "
+                f"{process_group_pid}"
+            )
+
+        try:
+            os.killpg(process_group_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True, None
+        except OSError as exc:
+            return False, f"SIGTERM failed: {exc}"
+
+        if self._wait_for_group_exit(
+            process_group_pid,
+            process,
+            self.termination_grace_seconds,
+        ):
+            return True, None
+
+        try:
+            os.killpg(process_group_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True, None
+        except OSError as exc:
+            return False, f"SIGKILL failed: {exc}"
+
+        if self._wait_for_group_exit(
+            process_group_pid,
+            process,
+            self.termination_kill_wait_seconds,
+        ):
+            return True, None
+        return False, (
+            f"process group {process_group_pid} did not exit after SIGKILL"
+        )
+
+    def _wait_for_group_exit(
+        self,
+        process_group_pid: int,
+        process: Optional[subprocess.Popen],
+        timeout_seconds: float,
+    ) -> bool:
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            if process is not None:
+                try:
+                    process.poll()
+                except Exception:
+                    pass
+            if not self._process_group_exists(process_group_pid):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(PROCESS_POLL_INTERVAL_SECONDS, remaining))
+
+    @staticmethod
+    def _process_group_exists(process_group_pid: int) -> bool:
+        try:
+            os.killpg(process_group_pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _terminate_process_handle(
+        self,
+        process: subprocess.Popen,
+    ) -> Tuple[bool, Optional[str]]:
+        """Portable fallback, also used by lightweight test doubles."""
+        try:
+            process.terminate()
+        except Exception as exc:
+            return False, f"terminate failed: {exc}"
+
+        wait = getattr(process, "wait", None)
+        if wait is None:
+            return True, None
+        try:
+            wait(timeout=self.termination_grace_seconds)
+            return True, None
+        except subprocess.TimeoutExpired:
+            pass
+        except TypeError:
+            # Test doubles may expose wait() without timeout support.
+            wait()
+            return True, None
+        except Exception as exc:
+            return False, f"wait failed: {exc}"
+
+        kill = getattr(process, "kill", None)
+        if kill is None:
+            return False, "process did not exit and has no kill method"
+        try:
+            kill()
+            wait(timeout=self.termination_kill_wait_seconds)
+            return True, None
+        except Exception as exc:
+            return False, f"SIGKILL fallback failed: {exc}"
+
+    def _reconcile_stale_jobs(self) -> None:
+        """Fail active jobs whose owning manager process is gone."""
+        try:
+            job_dirs = list(self.jobs_dir.iterdir())
+        except OSError as exc:
+            logger.warning(f"Could not scan jobs directory for reconciliation: {exc}")
+            return
+
+        for job_dir in job_dirs:
+            if not job_dir.is_dir():
+                continue
+            try:
+                resolved_job_dir = resolve_job_directory(
+                    self.jobs_dir,
+                    job_dir.name,
+                )
+                metadata_path = resolve_job_file(
+                    resolved_job_dir,
+                    "metadata.json",
+                )
+                metadata = self._read_metadata_file(metadata_path)
+            except Exception:
+                continue
+            if not metadata:
+                continue
+            if metadata.get("status") not in ACTIVE_JOB_STATUSES:
+                continue
+
+            owner_pid = metadata.get("owner_pid")
+            if self._pid_is_alive(owner_pid):
+                continue
+
+            cleanup_error = None
+            process_group_pid = metadata.get("process_group_pid")
+            if process_group_pid is not None:
+                if os.name == "posix":
+                    try:
+                        group_pid = int(process_group_pid)
+                    except (TypeError, ValueError):
+                        terminated = False
+                        cleanup_error = (
+                            f"invalid process group PID {process_group_pid!r}"
+                        )
+                    else:
+                        terminated, cleanup_error = self._terminate_posix_group(
+                            group_pid,
+                            None,
+                        )
+                else:
+                    cleanup_error = (
+                        "cannot signal a persisted process group on this platform"
+                    )
+                    terminated = False
+                if not terminated and cleanup_error is None:
+                    cleanup_error = "process group did not exit"
+
+            error = (
+                f"Job interrupted: owner process {owner_pid} is no longer running"
+            )
+            if cleanup_error:
+                error = f"{error}; process-group cleanup failed: {cleanup_error}"
+            metadata["status"] = JobStatus.FAILED.value
+            metadata["completed_at"] = datetime.now().isoformat()
+            metadata["error"] = error
+            try:
+                self._write_metadata_file(metadata_path, metadata)
+            except Exception as exc:
+                logger.warning(
+                    f"Could not reconcile metadata for job {job_dir.name}: {exc}"
+                )
+
+    @staticmethod
+    def _pid_is_alive(pid: Any) -> bool:
+        try:
+            process_id = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if process_id <= 0:
+            return False
+        try:
+            os.kill(process_id, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+        stat_path = Path(f"/proc/{process_id}/stat")
+        if stat_path.exists():
+            try:
+                return stat_path.read_text().split()[2] != "Z"
+            except (IndexError, OSError):
+                pass
+        return True
 
     def list_jobs(self, status: Optional[str] = None) -> Dict[str, Any]:
         """List all jobs, optionally filtered by status."""
