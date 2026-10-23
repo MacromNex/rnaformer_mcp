@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import numbers
 import sys
@@ -198,25 +199,38 @@ def load_model(
     if config is None:
         config = Config(config_file=str(config_path))
 
-    # The official fine-tuned LoRA checkpoints contain recycling weights even
-    # though their YAML declares cycling: false. The upstream CLI enables
-    # cycling before construction when a nonzero cycle count is requested.
-    if cycling_steps:
-        config.RNAformer.cycling = cycling_steps
-
-    model = RiboFormer(config.RNAformer)
-    if bool(getattr(config, "lora", False)):
-        model = insert_lora_layer(model, config)
-
     state_dict = torch.load(
         weights_path,
         map_location=resolved_device,
         weights_only=True,
     )
+
+    # The official fine-tuned LoRA checkpoints contain recycling weights even
+    # though their YAML declares cycling: false. The upstream CLI enables
+    # cycling before construction when a nonzero cycle count is requested.
+    configured_cycling = getattr(config.RNAformer, "cycling", False)
+    checkpoint_has_cycling = any(
+        "recycle_pair_norm." in key for key in state_dict
+    )
+    model_config = config.RNAformer
+    if cycling_steps:
+        config.RNAformer.cycling = cycling_steps
+    elif checkpoint_has_cycling and not configured_cycling:
+        # Build the checkpoint-compatible modules without changing the
+        # caller's model config. Explicit zero still disables cycling below.
+        model_config = copy.copy(config.RNAformer)
+        model_config.cycling = 1
+
+    model = RiboFormer(model_config)
+    if bool(getattr(config, "lora", False)):
+        model = insert_lora_layer(model, config)
+
     model.load_state_dict(state_dict, strict=True)
     model = model.float().to(resolved_device).eval()
     if cycling_steps and getattr(model, "cycling", False):
         model.cycle_steps = cycling_steps
+    elif checkpoint_has_cycling and not configured_cycling:
+        model.cycling = False
     return model, config, resolved_device
 
 

@@ -13,9 +13,14 @@ import pytest
 import torch
 
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:TypedStorage is deprecated:UserWarning"
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 MODELS = ROOT / "models"
+EXAMPLE_MODELS = ROOT / "examples" / "models"
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -349,6 +354,23 @@ def test_cycling_zero_uses_config_and_positive_value_updates_model(
     )
 
     assert runtime.applied_cycling_steps(model) == expected_cycles
+
+
+def test_real_intra_checkpoint_loads_with_explicit_zero_cycles() -> None:
+    runtime = runtime_module()
+
+    model, _, device = runtime.load_model(
+        EXAMPLE_MODELS / "RNAformer_32M_config_intra_family_finetuned.yml",
+        EXAMPLE_MODELS
+        / "RNAformer_32M_state_dict_intra_family_finetuned.pth",
+        device="cpu",
+        cycling_steps=0,
+    )
+
+    assert device == "cpu"
+    assert model.cycling is False
+    assert runtime.applied_cycling_steps(model) == 0
+    assert "recycle_pair_norm.weight" in model.state_dict()
 
 
 def test_predict_cli_forwards_explicit_zero(
