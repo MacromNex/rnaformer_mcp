@@ -22,17 +22,18 @@ Clean, self-contained scripts extracted from use cases for MCP tool wrapping.
 
 ### Prerequisites
 
-1. **Activate Environment**:
+1. **Install and activate the inference environment**:
    ```bash
-   # Activate the conda environment
-   eval "$(mamba shell hook --shell bash)"  # Initialize mamba if needed
-   mamba activate ./env  # or: conda activate ./env
+   bash quick_setup.sh
+   source ./env/bin/activate
    ```
 
-2. **Optional - Download Models** (for full functionality):
+2. **Optional - Download a model and the evaluation fixture**:
    ```bash
-   bash repo/RNAformer/download_all_models.sh
-   bash repo/RNAformer/download_all_datasets.sh
+   python scripts/rna_model_manager.py \
+     --action download --model intra_family
+   python scripts/rna_model_manager.py \
+     --action download --dataset test_sets
    ```
 
 ### Script Usage Examples
@@ -43,12 +44,12 @@ Clean, self-contained scripts extracted from use cases for MCP tool wrapping.
 # Basic usage
 python scripts/rna_structure_predict.py \
   --input "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACCA" \
-  --output results/prediction.json
+  --output predictions/prediction.json
 
 # With custom parameters
 python scripts/rna_structure_predict.py \
   --input "GCCCGCAU" \
-  --output results/prediction.json \
+  --output predictions/prediction.json \
   --cycling 10 \
   --threshold 0.6 \
   --verbose
@@ -56,22 +57,23 @@ python scripts/rna_structure_predict.py \
 # With custom config
 python scripts/rna_structure_predict.py \
   --input "GCCCGCAU" \
-  --output results/prediction.json \
+  --output predictions/prediction.json \
   --config configs/custom_predict.json
 ```
 
 #### 2. Model Evaluation
 
 ```bash
-# Evaluate on synthetic dataset
+# All selectors read the single official test_sets fixture
+# Evaluate on the synthetic selector
 python scripts/rna_model_evaluate.py \
   --input synthetic \
-  --output results/evaluation.json
+  --output evaluations/synthetic.json
 
 # Evaluate on all datasets
 python scripts/rna_model_evaluate.py \
   --input all \
-  --output results/full_evaluation.json \
+  --output evaluations/full.json \
   --verbose
 
 # With custom model
@@ -94,6 +96,11 @@ python scripts/rna_model_manager.py --action status
 python scripts/rna_model_manager.py \
   --action download \
   --model intra_family
+
+# Download the only dataset artifact (contains all evaluation selectors)
+python scripts/rna_model_manager.py \
+  --action download \
+  --dataset test_sets
 
 # Create sample files for testing
 python scripts/rna_model_manager.py --action create_samples
@@ -168,7 +175,7 @@ All scripts handle common errors gracefully:
 ### Missing Models
 ```bash
 ❌ Error during prediction: Model file not found: examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth
-To download models, run: bash repo/RNAformer/download_all_models.sh
+To download models, run: python scripts/rna_model_manager.py --action download --model intra_family
 ```
 
 ### Invalid Input
@@ -179,25 +186,27 @@ To download models, run: bash repo/RNAformer/download_all_models.sh
 ### Missing Dependencies
 ```bash
 ❌ Error importing required modules: No module named 'torch'
-Please ensure the conda environment is activated and all dependencies are installed.
+Run `bash quick_setup.sh`, then use `./env/bin/python`.
 ```
 
 ## Dependencies
 
-### Essential (all scripts)
-- `python>=3.8`
-- `numpy`
-- `pathlib` (standard library)
-- `argparse` (standard library)
-- `json` (standard library)
+Install the pinned inference profile with `python -m pip install -r
+requirements.txt`. It includes FastMCP/MCP, Pydantic, Loguru, PyTorch, NumPy,
+PyYAML, einops, LoRA, rotary embeddings, pandas, tabulate, and tqdm.
+`requirements-dev.txt` adds pytest.
 
-### ML-specific (prediction & evaluation)
-- `torch>=2.0`
-- `yaml`
+Training dependencies, including `deepspeed`, are unsupported in this
+inference profile.
 
-### Optional
-- `tabulate` (for table formatting in evaluation)
-- `tqdm` (enhanced progress bars)
+## Output Root and Precision
+
+Relative output paths resolve under `outputs/` by default. Set
+`RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to move the root. Absolute paths and
+`..` segments are rejected.
+
+Inference loads all models and inputs in fp32 on CPU and CUDA. No silent
+half-precision fallback is used.
 
 ## File Structure
 
@@ -225,23 +234,27 @@ examples/
 ## Performance Notes
 
 - **Startup time**: ~2-3 seconds for scripts with model dependencies
-- **Memory usage**: ~2GB when models are loaded
+- **Memory usage**: roughly 2GB system RAM; CUDA models use hundreds of MiB
 - **Device support**: Auto-detects CUDA availability, falls back to CPU
+- **Precision**: fp32 on both CPU and CUDA
 - **Lazy loading**: Repo dependencies are only loaded when needed
 
 ## Troubleshooting
 
 ### Environment Issues
 ```bash
-# Reinitialize mamba if needed
-eval "$(mamba shell hook --shell bash)"
-mamba activate ./env
+# Reuse or atomically rebuild the environment
+bash quick_setup.sh
+source ./env/bin/activate
 ```
 
 ### Missing Models
 ```bash
-# Download all models (requires ~500MB disk space)
-bash repo/RNAformer/download_all_models.sh
+# Download a model
+python scripts/rna_model_manager.py --action download --model intra_family
+
+# Download the official evaluation fixture
+python scripts/rna_model_manager.py --action download --dataset test_sets
 
 # Or create sample files for testing
 python scripts/rna_model_manager.py --action create_samples
@@ -250,10 +263,11 @@ python scripts/rna_model_manager.py --action create_samples
 ### Import Errors
 ```bash
 # Check if environment is properly activated
-python -c "import torch; print('PyTorch available')"
+./env/bin/python -c "import torch; print('PyTorch available')"
 
-# Install missing dependencies
-mamba install pytorch numpy pyyaml -c pytorch
+# Repair the pinned inference dependencies
+./env/bin/python -m pip install -r requirements.txt
+./env/bin/python -m pip check
 ```
 
 ---

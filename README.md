@@ -5,11 +5,10 @@ A Model Context Protocol (MCP) server providing access to RNAformer, a deep lear
 ## Quick Start
 
 ### Prerequisites
-- Mamba or Conda (mamba recommended for faster installation)
-- Python 3.10+
+- Python 3.10+ with `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
 - CUDA-compatible GPU (optional, for accelerated inference)
 - 8GB+ system RAM recommended
-- 2GB+ disk space for models and dependencies
+- 8GB+ free disk space for CUDA-enabled PyTorch and model dependencies
 
 ### Quick Setup
 
@@ -20,35 +19,44 @@ cd rnaformer_mcp
 bash quick_setup.sh
 ```
 
-This will automatically create the environment and install all dependencies.
+The script creates `./env` in a temporary sibling directory and only publishes
+it after installation succeeds. It selects `uv`, `mamba`, `conda`,
+`virtualenv`, or `venv` automatically, clones RNAformer at pinned upstream
+commit `196e7dea01e5446cfbcb9e9b594cd10a8b537372`, installs
+`requirements.txt`, removes the unsupported training package `deepspeed` if
+present, runs `pip check`, and smoke-tests the server imports.
+
+Override defaults when needed:
+
+```bash
+RNAFORMER_ENV_MANAGER=virtualenv RNAFORMER_ENV_DIR=/path/to/env bash quick_setup.sh
+```
 
 ### Manual Installation (Alternative)
 
 If you prefer manual installation:
 
 ```bash
-# Create conda environment
-mamba create -p ./env python=3.10 pip -y
-mamba activate ./env
+# Create and activate an environment with any supported tool
+virtualenv --python python3 ./env
+source ./env/bin/activate
 
-# Install core MCP dependencies
-pip install loguru click pandas numpy tqdm
+# Install the inference profile (development tools are optional)
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 
-# Install RNAformer dependencies
-pip install -r ./repo/RNAformer/requirements.txt
+# Clone the audited upstream source at the pinned commit
+git clone https://github.com/automl/RNAformer.git repo/RNAformer
+git -C repo/RNAformer checkout --detach 196e7dea01e5446cfbcb9e9b594cd10a8b537372
 
-# Install FastMCP framework
-pip install --force-reinstall --no-cache-dir fastmcp
+# Verify the environment
+python -m pip check
 ```
 
 ### Running the MCP Server
 
 ```bash
-# Activate the environment
-mamba activate ./env
-
-# Run the MCP server
-python src/server.py
+./env/bin/python src/server.py
 ```
 
 ### Using with Claude Desktop
@@ -59,10 +67,10 @@ Add to your Claude Desktop configuration:
 {
   "mcpServers": {
     "RNAformer": {
-      "command": "mamba",
-      "args": ["run", "-p", "./env", "python", "src/server.py"],
+      "command": "/absolute/path/to/env/bin/python",
+      "args": ["/absolute/path/to/src/server.py"],
       "env": {
-        "PYTHONPATH": "./scripts"
+        "PYTHONPATH": "/absolute/path/to/scripts"
       }
     }
   }
@@ -73,10 +81,10 @@ Add to your Claude Desktop configuration:
 
 ```bash
 # Install the server for easy access
-fastmcp install rnaformer src/server.py
+./env/bin/fastmcp install rnaformer src/server.py
 
 # Test the server
-fastmcp dev src/server.py
+./env/bin/fastmcp dev src/server.py
 ```
 
 ## Verified Examples
@@ -85,15 +93,12 @@ These examples have been tested and verified to work:
 
 ### Example 1: RNA Sequence Prediction
 ```bash
-# Activate environment (use mamba if available, otherwise conda)
-mamba activate ./env  # or: conda activate ./env
-
 # Test the script help and functionality
 cd examples
-python use_case_1_rna_prediction.py --help
+../env/bin/python use_case_1_rna_prediction.py --help
 
 # Run with default tRNA sequence (will show error for missing models)
-python use_case_1_rna_prediction.py
+../env/bin/python use_case_1_rna_prediction.py
 
 # Expected output: Error message explaining model files need to be downloaded
 # Error: Model file not found: examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth
@@ -102,10 +107,10 @@ python use_case_1_rna_prediction.py
 ### Example 2: Model Evaluation
 ```bash
 # Test evaluation script
-python use_case_2_model_evaluation.py --help
+../env/bin/python use_case_2_model_evaluation.py --help
 
 # Run evaluation (will show error for missing models)
-python use_case_2_model_evaluation.py --eval_synthetic
+../env/bin/python use_case_2_model_evaluation.py --eval_synthetic
 
 # Expected output: Error message explaining model files need to be downloaded
 ```
@@ -113,13 +118,13 @@ python use_case_2_model_evaluation.py --eval_synthetic
 ### Example 3: Model Management
 ```bash
 # List available models (works without downloading)
-python use_case_3_download_models.py --list_models
+../env/bin/python use_case_3_download_models.py --list_models
 
 # Check download status
-python use_case_3_download_models.py --status
+../env/bin/python use_case_3_download_models.py --status
 
 # Create sample data files for testing
-python use_case_3_download_models.py --create_samples
+../env/bin/python use_case_3_download_models.py --create_samples
 ```
 
 ### Execution Results
@@ -131,55 +136,35 @@ All scripts successfully:
 - ✅ Validate input parameters
 - ✅ Provide clear error messages and solutions
 
-Results stored in `results/` directory:
-- `results/uc_001/mock_prediction_results.json`: Example prediction output format
-- `results/uc_002/mock_evaluation_results.json`: Example evaluation output format
-- `results/uc_003/download_log.txt`: Model management status
+Generated files default to the `outputs/` root. Set
+`RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to relocate it. Caller paths must be
+relative, must not contain `..`, and must stay inside that root.
 
 ## Installed Packages
 
-Key packages installed in `./env`:
+`requirements.txt` is the minimal inference profile:
 
-**Deep Learning Framework:**
-- torch==2.1.0 (with CUDA 12.1 support)
-- torchvision==0.16.0
-- torchaudio==2.1.0
-- pytorch-lightning==2.0.4
+- MCP: `fastmcp==2.14.1`, `mcp==1.26.0`, `pydantic==2.11.7`, `loguru==0.7.3`
+- Model runtime: `torch==2.1.0`, `numpy==1.26.4`, `PyYAML==6.0.3`,
+  `einops==0.8.2`, `loralib==0.1.2`, `rotary-embedding-torch==0.5.3`
+- Evaluation and progress output: `pandas==2.0.2`, `tabulate==0.10.0`,
+  `tqdm==4.70.1`
 
-**Scientific Computing:**
-- numpy==1.26.4
-- scipy==1.15.3
-- pandas==2.0.2
-- scikit-learn==1.3.0
-- matplotlib==3.7.2
-
-**RNAformer Specific:**
-- transformers==4.30.2
-- datasets==2.13.1
-- loralib==0.1.2 (Low-Rank Adaptation)
-- rotary-embedding-torch==0.5.3
-- deepspeed==0.9.5
-
-**MCP Framework:**
-- fastmcp==2.14.1
-- loguru==0.7.3
-- click==8.3.1
-- pydantic>=2.11.7
-- rich>=13.9.4
-
-**CUDA Support (automatically installed):**
-- nvidia-cuda-runtime-cu12==12.1.105
-- nvidia-cudnn-cu12==8.9.2.26
-- nvidia-cublas-cu12==12.1.3.1
-- Complete CUDA 12.1 toolkit
+`requirements-dev.txt` adds `pytest`. The upstream training dependency
+`deepspeed==0.9.5` is intentionally excluded: it requires Pydantic 1 and is
+incompatible with this FastMCP/Pydantic 2 inference profile. Training is not
+supported by this MCP setup.
 
 ## Directory Structure
 
 ```
 ./
 ├── README.md                      # This file
-├── requirements.txt               # Python dependencies
-├── env/                          # Main conda environment (Python 3.10.19)
+├── requirements.txt               # Inference dependencies
+├── requirements-dev.txt           # Test dependencies
+├── quick_setup.sh                 # Atomic pinned-commit installer
+├── env/                           # Isolated Python environment
+├── outputs/                       # Default output root (created on demand)
 ├── src/                          # MCP server source code
 │   ├── server.py                 # Main MCP server entry point
 │   ├── jobs/                     # Job management system
@@ -212,8 +197,8 @@ Key packages installed in `./env`:
 │   ├── step3_environment.md      # Environment setup report
 │   ├── step3_use_cases.md        # Use cases analysis
 │   └── step6_mcp_tools.md        # MCP tools documentation
-└── repo/                         # Original RNAformer repository
-    └── RNAformer/                # Complete source code and models
+└── repo/
+    └── RNAformer/                # Pinned upstream checkout
 ```
 
 ## MCP Tools Available
@@ -255,6 +240,7 @@ Use predict_rna_structure with sequence "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGC
 ```
 Use manage_rna_models with action "list_models"
 Use manage_rna_models with action "download" and model_name "intra_family"
+Use manage_rna_models with action "download" and dataset_name "test_sets"
 ```
 
 ## Core Features
@@ -298,15 +284,20 @@ Each model includes:
 - **State Dictionary** (.pth): Neural network weights
 - **Configuration** (.yml): Model architecture and parameters
 
+The download identifiers are exactly `biophysical`, `bprna`,
+`intra_family`, and `inter_family`. There is one dataset download artifact,
+`test_sets`; values such as `pdb_ts1`, `synthetic`, and `bprna` are evaluation
+selectors within that fixture, not separate download names.
+
 ## Example Usage
 
 ### Quick RNA Prediction
 ```bash
 # Predict structure for a tRNA sequence
-python examples/use_case_1_rna_prediction.py
+./env/bin/python examples/use_case_1_rna_prediction.py
 
 # Custom sequence with specific model
-python examples/use_case_1_rna_prediction.py \
+./env/bin/python examples/use_case_1_rna_prediction.py \
     --sequence "GGGGAAAAAAAACCCC" \
     --cycling 6 \
     --output my_prediction.json
@@ -315,25 +306,28 @@ python examples/use_case_1_rna_prediction.py \
 ### Model Evaluation
 ```bash
 # Evaluate on all test sets
-python examples/use_case_2_model_evaluation.py
+./env/bin/python examples/use_case_2_model_evaluation.py
 
 # Quick synthetic dataset test
-python examples/use_case_2_model_evaluation.py --eval_synthetic
+./env/bin/python examples/use_case_2_model_evaluation.py --eval_synthetic
 
 # Save detailed results
-python examples/use_case_2_model_evaluation.py --save_predictions --output evaluation.json
+./env/bin/python examples/use_case_2_model_evaluation.py --save_predictions --output evaluation.json
 ```
 
 ### Model Management
 ```bash
 # List available models
-python examples/use_case_3_download_models.py --list_models
+./env/bin/python examples/use_case_3_download_models.py --list_models
 
 # Check download status
-python examples/use_case_3_download_models.py --status
+./env/bin/python examples/use_case_3_download_models.py --status
+
+# Download the single official test-set fixture
+./env/bin/python examples/use_case_3_download_models.py --dataset test_sets
 
 # Create test data
-python examples/use_case_3_download_models.py --create_samples
+./env/bin/python examples/use_case_3_download_models.py --create_samples
 ```
 
 ## Performance Characteristics
@@ -347,7 +341,9 @@ python examples/use_case_3_download_models.py --create_samples
 ### Hardware Requirements
 - **Minimum**: CPU-only, 4GB RAM
 - **Recommended**: CUDA GPU, 8GB+ VRAM, 16GB+ RAM
-- **Storage**: 2-5GB (models + dependencies)
+- **Storage**: 6GB+ for the environment and models
+- **Precision**: RNAformer inference runs in fp32 on CPU and CUDA; there is no
+  silent half-precision fallback.
 
 ### Accuracy Benchmarks
 On standard test sets:
@@ -365,12 +361,11 @@ Error: Model file not found: examples/models/...
 ```
 **Solution**: Download models using:
 ```bash
-# For real models, run the original download scripts:
-bash repo/RNAformer/download_all_models.sh
-bash repo/RNAformer/download_all_datasets.sh
+# One or more model identifiers
+./env/bin/python scripts/rna_model_manager.py --action download --model intra_family
 
-# For testing, create samples:
-python examples/use_case_3_download_models.py --create_samples
+# The single official evaluation fixture
+./env/bin/python scripts/rna_model_manager.py --action download --dataset test_sets
 ```
 
 **CUDA Memory Issues:**
@@ -388,16 +383,16 @@ RuntimeError: CUDA out of memory
 ImportError: No module named 'RNAformer'
 ```
 **Solutions**:
-1. Activate environment: `mamba activate ./env`
-2. Check Python path includes repo directory
-3. Verify all dependencies installed
+1. Run `bash quick_setup.sh` again to reuse or rebuild the environment.
+2. Run `./env/bin/python -m pip check`.
+3. Start with `./env/bin/python src/server.py`.
 
 ### Performance Issues
 
 **Slow Predictions:**
 - Use GPU acceleration: `--device cuda`
 - Reduce recycling: `--cycling 3`
-- Update to latest PyTorch/CUDA
+- Keep fp32 precision; half precision is unsupported by the audited profile
 
 **Large Memory Usage:**
 - Process sequences individually
@@ -406,10 +401,9 @@ ImportError: No module named 'RNAformer'
 
 ### Common Fixes
 
-1. **Reinstall FastMCP**: `pip install --force-reinstall fastmcp`
-2. **Update CUDA drivers**: Ensure CUDA 12.1 compatibility
-3. **Clear cache**: `pip cache purge`
-4. **Environment reset**: Delete `./env` and reinstall
+1. **Repair dependencies**: `./env/bin/python -m pip install -r requirements.txt`
+2. **Check consistency**: `./env/bin/python -m pip check`
+3. **Rebuild atomically**: `bash quick_setup.sh`
 
 ## Technical Details
 
@@ -458,24 +452,27 @@ GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACC
 ## Development Notes
 
 ### Environment Strategy
-- **Single Environment**: Python 3.10+ meets both RNAformer and MCP requirements
-- **Package Manager**: Mamba preferred for faster dependency resolution
-- **CUDA Support**: Automatic CUDA 12.1 detection and installation
-- **Compatibility**: Handles numpy version conflicts automatically
+- **Single inference environment**: Python 3.10+ with the pinned requirements
+- **Package managers**: `uv`, `mamba`, `conda`, `virtualenv`, or `venv`
+- **Upstream source**: cloned only at `196e7dea01e5446cfbcb9e9b594cd10a8b537372`
+- **Precision**: explicit fp32 for model parameters and inference on CPU/CUDA
+- **Training**: unsupported; `deepspeed==0.9.5` is not installed because it
+  conflicts with the Pydantic 2 MCP stack
 
 ### Installation Verification
 The installation process includes automatic verification of:
-- [x] Python version compatibility (3.10.19)
-- [x] Core dependencies (PyTorch, NumPy, Pandas)
-- [x] CUDA availability detection
-- [x] FastMCP framework integration
-- [x] Example script functionality
+- [x] Python 3.10+ compatibility
+- [x] Inference requirements and a passing `pip check`
+- [x] FastMCP, MCP, Pydantic, Loguru, PyTorch, and RNAformer imports
+- [x] MCP server module import
 
 ### Known Limitations
 1. **Flash Attention**: Requires Ampere/Ada/Hopper GPUs (A100, RTX 3090+)
 2. **Sequence Length**: Maximum 512 nucleotides
 3. **Model Size**: Large models require significant GPU memory
-4. **Dependency Conflicts**: Some minor conflicts with system packages (non-critical)
+4. **Half Precision**: Upstream fp16 can overflow on T4 hardware; this profile
+   deliberately runs fp32
+5. **Training**: DeepSpeed-based training is outside the MCP inference profile
 
 ## Citation
 

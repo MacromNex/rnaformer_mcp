@@ -1,0 +1,14 @@
+# Inference-only runtime. Optional training dependencies are not included.
+fastmcp==2.14.1
+mcp==1.26.0
+pydantic==2.11.7
+loguru==0.7.3
+torch==2.1.0
+numpy==1.26.4
+PyYAML==6.0.3
+einops==0.8.2
+loralib==0.1.2
+rotary-embedding-torch==0.5.3
+pandas==2.0.2
+tabulate==0.10.0
+tqdm==4.70.1

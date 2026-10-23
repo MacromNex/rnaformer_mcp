@@ -2,6 +2,16 @@
 
 This directory contains standalone Python scripts demonstrating common RNAformer use cases. Each script is self-contained and can be run independently to showcase different aspects of RNA secondary structure prediction.
 
+Install the pinned inference environment before running the examples:
+
+```bash
+bash ../quick_setup.sh
+source ../env/bin/activate
+```
+
+Commands below assume that environment is active. Test dependencies are
+available from `../requirements-dev.txt`.
+
 ## Available Use Cases
 
 ### 1. Single RNA Sequence Prediction
@@ -53,7 +63,7 @@ python use_case_2_model_evaluation.py --save_predictions --output evaluation_res
 ```
 
 **Features**:
-- Multiple test datasets (PDB, synthetic, BPRNA)
+- Multiple evaluation selectors (PDB, synthetic, BPRNA)
 - Comprehensive metrics (F1, MCC, precision, recall, solved rate)
 - Per-sample and aggregate statistics
 - Confusion matrix analysis
@@ -120,6 +130,10 @@ RNAformer provides several pre-trained models optimized for different scenarios:
 | `intra_family` | Fine-tuned on intra-family data | Similar RNA families |
 | `inter_family` | Fine-tuned on inter-family data | Diverse RNA families |
 
+These four identifiers are model download names. Dataset download uses the
+single `test_sets` artifact; names such as `synthetic`, `bprna`, `pdb_ts1`,
+`pdb_ts2`, `pdb_ts3`, and `pdb_ts_hard` select subsets inside that fixture.
+
 ## Sample Data
 
 The `data/` directory contains example RNA sequences for testing:
@@ -132,16 +146,15 @@ The `data/` directory contains example RNA sequences for testing:
 
 All scripts require:
 - Python 3.10+
-- PyTorch 2.1.0
-- PyTorch Lightning 2.0.4
-- Additional dependencies (see `../requirements.txt`)
+- The pinned inference dependencies in `../requirements.txt`
+- No training stack; `deepspeed` is unsupported in this profile
 
 ## Quick Start
 
 1. **Set up the environment**:
    ```bash
-   # Activate the conda environment
-   conda activate ./env
+   bash ../quick_setup.sh
+   source ../env/bin/activate
    ```
 
 2. **Create sample data**:
@@ -155,6 +168,10 @@ All scripts require:
    ```
 
 ## Output Formats
+
+Relative output paths are confined to the `outputs/` root by default. Set
+`RNAFORMER_OUTPUT_ROOT=/path/to/outputs` to change the root; absolute paths and
+`..` segments are rejected.
 
 ### Prediction Output
 ```json
@@ -192,6 +209,8 @@ All scripts require:
 ## Performance Notes
 
 - **GPU Acceleration**: All scripts automatically detect and use CUDA if available
+- **Precision**: Model weights and inference run in fp32 on CPU and CUDA, with
+  no silent half-precision fallback
 - **Memory Usage**: Large models require 8GB+ GPU memory for optimal performance
 - **Cycling**: Higher cycling values (6-10) improve accuracy but increase computation time
 - **Batch Size**: Evaluation scripts process samples individually for memory efficiency
@@ -216,7 +235,7 @@ All scripts require:
    ```
    ImportError: No module named 'RNAformer'
    ```
-   **Solution**: Ensure conda environment is activated and repo is in Python path
+   **Solution**: Run `bash ../quick_setup.sh` and use `../env/bin/python`
 
 ### Getting Help
 
