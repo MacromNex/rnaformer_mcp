@@ -96,7 +96,7 @@ Add to your Claude Desktop configuration:
 ```bash
 # Generate client configuration without modifying client settings
 ./env/bin/fastmcp install mcp-json src/server.py \
-    --name RNAformer --with-requirements requirements.txt
+    --name RNAformer --with-requirements requirements.txt --python 3.10
 
 # Test the server
 ./env/bin/fastmcp dev src/server.py
