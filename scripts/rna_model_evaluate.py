@@ -17,6 +17,7 @@ Example:
 # Minimal Imports (only essential packages)
 # ==============================================================================
 import argparse
+import math
 import numbers
 from pathlib import Path
 from typing import Union, Optional, Dict, Any, List, Tuple
@@ -190,9 +191,8 @@ def _metrics_from_counts(
         if precision + recall
         else 0.0
     )
-    denominator = np.sqrt(
-        (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
-    )
+    mcc_product = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
+    denominator = math.sqrt(float(mcc_product)) if mcc_product else 0.0
     mcc = (
         (tp * tn - fp * fn) / denominator
         if denominator > 0

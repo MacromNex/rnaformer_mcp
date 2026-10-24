@@ -574,6 +574,15 @@ def test_calculate_metrics_uses_full_matrix_confusion_counts() -> None:
     assert script.calculate_metrics(target, target)["solved"] == 1
 
 
+def test_metrics_from_large_counts_do_not_overflow_sqrt() -> None:
+    script = script_module()
+
+    metrics = script._metrics_from_counts(500_000, 500_000, 500_000, 500_000)
+
+    assert metrics["mcc"] == 0.0
+    assert metrics["accuracy"] == 0.5
+
+
 def test_aggregate_metrics_averages_samples_and_uses_exact_solved_rate() -> None:
     script = script_module()
     sample_results = [
