@@ -611,6 +611,61 @@ def test_cancel_before_worker_spawn_finishes_cancelled(
     assert not manager._running_jobs
 
 
+def test_post_spawn_metadata_failure_terminates_entire_process_group(
+    tmp_path: Path,
+    helper_script: Path,
+) -> None:
+    from jobs.manager import JobManager
+
+    class FailingSpawnMetadataManager(JobManager):
+        def __init__(self, *args, **kwargs):
+            self.failure_injected = False
+            super().__init__(*args, **kwargs)
+
+        def _save_metadata(self, job_id: str, metadata: dict) -> None:
+            if (
+                metadata.get("process_group_pid") is not None
+                and not self.failure_injected
+            ):
+                pid_file = Path(metadata["args"]["pid_file"])
+                wait_until(pid_file.exists)
+                self.failure_injected = True
+                raise OSError("forced post-spawn metadata save failure")
+            super()._save_metadata(job_id, metadata)
+
+    manager = FailingSpawnMetadataManager(
+        tmp_path / "jobs",
+        termination_grace_seconds=0.2,
+        termination_kill_wait_seconds=2.0,
+    )
+    job_id, pid_file = submit_helper(
+        manager,
+        helper_script,
+        tmp_path,
+        name="post-spawn-save-failure",
+        spawn_child=True,
+    )
+    pids = read_pids(pid_file)
+
+    try:
+        wait_until(lambda: job_id not in manager._job_threads)
+        metadata = json.loads(
+            (tmp_path / "jobs" / job_id / "metadata.json").read_text()
+        )
+        assert metadata["status"] == "failed"
+        assert "forced post-spawn metadata save failure" in metadata["error"]
+        assert process_group_exists(pids["parent"]) is False
+        assert pid_exists(pids["parent"]) is False
+        assert pid_exists(pids["child"]) is False
+    finally:
+        if process_group_exists(pids["parent"]):
+            try:
+                os.killpg(pids["parent"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        wait_until(lambda: not manager._job_threads)
+
+
 def test_reaped_process_is_unregistered_before_output_publication(
     tmp_path: Path,
     helper_script: Path,

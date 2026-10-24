@@ -333,6 +333,7 @@ class JobManager:
                 env=job_environment,
                 **popen_options,
             )
+            process_group_identity = self._process_identity(process.pid)
 
             try:
                 self._running_jobs[job_id] = process
@@ -340,9 +341,7 @@ class JobManager:
                 if metadata is None:
                     metadata = {}
                 metadata["process_group_pid"] = process.pid
-                metadata["process_group_identity"] = self._process_identity(
-                    process.pid
-                )
+                metadata["process_group_identity"] = process_group_identity
                 metadata["owner_pid"] = os.getpid()
                 metadata["owner_identity"] = self._process_identity(
                     os.getpid()
@@ -351,7 +350,16 @@ class JobManager:
                 self._save_metadata(job_id, metadata)
             except Exception:
                 self._running_jobs.pop(job_id, None)
-                self._terminate_process_handle(process)
+                terminated, termination_error = self._terminate_process_group(
+                    process,
+                    process_group_pid=process.pid,
+                    expected_identity=process_group_identity,
+                )
+                if not terminated:
+                    logger.error(
+                        f"Could not clean up spawned process group for job "
+                        f"{job_id}: {termination_error}"
+                    )
                 raise
             return process
 
