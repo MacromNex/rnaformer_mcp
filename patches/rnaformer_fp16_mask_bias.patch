@@ -1,0 +1,22 @@
+diff --git a/RNAformer/module/axial_attention.py b/RNAformer/module/axial_attention.py
+index 9fc7cad..4295add 100644
+--- a/RNAformer/module/axial_attention.py
++++ b/RNAformer/module/axial_attention.py
+@@ -111,7 +111,7 @@ class Attention2d(nn.Module):
+         self.model_dim = model_dim
+ 
+         if precision == "fp32" or precision == 32 or precision == "bf16":
+-            self.mask_bias = -1e9
++            self.mask_bias = -65504.0
+         elif precision == "fp16" or precision == 16:
+             self.mask_bias = -1e4
+         else:
+@@ -229,7 +229,7 @@ class AxialAttention(nn.Module):
+ 
+         precision = str(config.precision)
+         if "32" in config.precision or "bf16" in config.precision:
+-            self.mask_bias = -1e9
++            self.mask_bias = -65504.0
+         elif "16" in config.precision:
+             self.mask_bias = -1e4
+         else:

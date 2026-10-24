@@ -29,6 +29,10 @@ environments use their activated shell; conda/mamba prefixes use
 `conda run -p <prefix>` or `mamba run -p <prefix>` without sourcing
 `<prefix>/bin/activate`.
 
+The setup also applies a two-line compatibility patch to the pinned upstream
+checkout, replacing an fp16-unrepresentable attention mask value. The MCP
+inference profile itself continues to run in fp32.
+
 An existing environment is reused only if that complete smoke test passes; it
 is never modified in place. Otherwise the old environment is moved to a
 timestamped `<env>.backup.<timestamp>.<pid>` path, the final environment is
@@ -498,8 +502,9 @@ The installation process includes automatic verification of:
    intra-family/inter-family models, 490 for BPRNA, and 200 for biophysical
    (500/490/200)
 3. **Model Size**: Large models require significant GPU memory
-4. **Half Precision**: Upstream fp16 can overflow on T4 hardware; this profile
-   deliberately runs fp32
+4. **Half Precision**: The pinned upstream checkout is patched during setup so
+   its fp16 attention mask is representable on T4. The MCP inference profile
+   deliberately continues to run fp32.
 5. **Training**: DeepSpeed-based training is outside the MCP inference profile
 
 ## Citation

@@ -11,6 +11,7 @@ ENV_MANAGER="${RNAFORMER_ENV_MANAGER:-auto}"
 UPSTREAM_URL="${RNAFORMER_UPSTREAM_URL:-https://github.com/automl/RNAformer.git}"
 UPSTREAM_COMMIT="196e7dea01e5446cfbcb9e9b594cd10a8b537372"
 REQUIREMENTS_FILE="${ROOT_DIR}/requirements.txt"
+UPSTREAM_PATCH="${ROOT_DIR}/patches/rnaformer_fp16_mask_bias.patch"
 
 REPO_STAGING=""
 TRANSACTION_ACTIVE=0
@@ -314,6 +315,21 @@ ensure_upstream() {
     REPO_STAGING=""
 }
 
+ensure_upstream_patch() {
+    [[ -f "${UPSTREAM_PATCH}" ]] ||
+        fail "Missing upstream compatibility patch: ${UPSTREAM_PATCH}."
+
+    if git -C "${REPO_DIR}" apply --reverse --check "${UPSTREAM_PATCH}" >/dev/null 2>&1; then
+        printf 'RNAformer fp16 compatibility patch already applied\n'
+        return 0
+    fi
+    if ! git -C "${REPO_DIR}" apply --check "${UPSTREAM_PATCH}"; then
+        fail "RNAformer fp16 compatibility patch does not apply to ${REPO_DIR}."
+    fi
+    git -C "${REPO_DIR}" apply "${UPSTREAM_PATCH}"
+    printf 'Applied RNAformer fp16 compatibility patch\n'
+}
+
 main() {
     [[ -f "${REQUIREMENTS_FILE}" ]] ||
         fail "Missing ${REQUIREMENTS_FILE}."
@@ -323,6 +339,7 @@ main() {
 
     printf 'Setting up RNAformer MCP inference environment\n'
     ensure_upstream
+    ensure_upstream_patch
 
     local manager=""
     manager="$(existing_environment_manager "${ENV_MANAGER}")"
