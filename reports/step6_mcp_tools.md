@@ -189,6 +189,17 @@ All tools return structured error responses:
 }
 ```
 
+A query for an existing job uses `status: "success"` plus `job_status`.
+A job that itself failed therefore remains a successful API query:
+
+```json
+{
+  "status": "success",
+  "job_status": "failed",
+  "error": "Job execution failed"
+}
+```
+
 ### Common Error Types:
 - **FileNotFoundError**: Required model files not found
 - **ValueError**: Invalid input parameters (e.g., invalid RNA sequence)

@@ -250,6 +250,12 @@ Job IDs are 8 lowercase hexadecimal characters.
 `success` or `error` for the API call, while `job_status` is the job state
 (`pending`, `running`, `completed`, `failed`, or `cancelled`).
 
+```json
+{"status": "success", "job_id": "abc12345", "job_status": "running"}
+{"status": "success", "job_id": "abc12345", "job_status": "failed", "error": "..."}
+{"status": "error", "error": "Job abc12345 not found"}
+```
+
 ```
 1. Submit: submit_model_evaluation with dataset "all"
 2. Check: get_job_status with job_id "abc12345"
