@@ -102,6 +102,10 @@ Add to your Claude Desktop configuration:
 ./env/bin/fastmcp dev src/server.py
 ```
 
+FastMCP 2.14 generates a `uv run` configuration for the `mcp-json` target, so
+`uv` must also be available when the client launches that configuration. If
+`uv` is not installed, use the manual Claude Desktop configuration above.
+
 ## Verified Examples
 
 These examples have been tested and verified to work:

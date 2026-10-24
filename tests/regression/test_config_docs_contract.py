@@ -190,6 +190,7 @@ def test_public_docs_use_current_fastmcp_install_contract() -> None:
     assert "fastmcp install rnaformer src/server.py" not in readme
     assert "fastmcp install mcp-json src/server.py" in readme
     assert "fastmcp dev src/server.py" in readme
+    assert "FastMCP 2.14 generates a `uv run` configuration" in readme
 
 
 def test_public_performance_claims_match_final_benchmark_evidence() -> None:
