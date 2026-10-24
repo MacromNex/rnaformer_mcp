@@ -578,9 +578,16 @@ def test_metrics_from_large_counts_do_not_overflow_sqrt() -> None:
     script = script_module()
 
     metrics = script._metrics_from_counts(500_000, 500_000, 500_000, 500_000)
+    nonzero_metrics = script._metrics_from_counts(
+        600_000,
+        1_000_000,
+        500_000,
+        500_000,
+    )
 
     assert metrics["mcc"] == 0.0
     assert metrics["accuracy"] == 0.5
+    assert nonzero_metrics["mcc"] == pytest.approx(0.21212121212121213)
 
 
 def test_aggregate_metrics_averages_samples_and_uses_exact_solved_rate() -> None:
