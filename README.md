@@ -403,8 +403,8 @@ performance curve used homogeneous `A` sequences to measure compute and memory
 scaling; it is not an accuracy benchmark.
 
 Measured full-fixture evaluation times on the same device were approximately
-83 seconds for all four PDB subsets (153 samples), 2,279 seconds for the
-3,344-sample synthetic set, and 3,509 seconds for the 1,305-sample BPRNA set.
+82.7 seconds for all four PDB subsets (153 samples), 2,277 seconds for the
+3,344-sample synthetic set, and 3,521 seconds for the 1,305-sample BPRNA set.
 The complete 4,802-sample benchmark took about 1 hour 38 minutes in aggregate.
 
 ### Hardware Requirements

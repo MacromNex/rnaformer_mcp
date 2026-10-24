@@ -200,7 +200,15 @@ def test_public_performance_claims_match_final_benchmark_evidence() -> None:
     assert "**F1-Score**: 0.75-0.85" not in readme
     assert "**Solved Rate**: 10-25%" not in readme
     assert "**Large sequences** (200-500 nt): 5-15 seconds" not in readme
-    for measured_value in ("0.6938", "0.5660", "0.5510", "27.804"):
+    for measured_value in (
+        "0.6938",
+        "0.5660",
+        "0.5510",
+        "27.804",
+        "82.7 seconds",
+        "2,277 seconds",
+        "3,521 seconds",
+    ):
         assert measured_value in readme
 
 
