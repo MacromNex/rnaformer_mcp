@@ -17,6 +17,7 @@ Clean, self-contained scripts extracted from use cases for MCP tool wrapping.
 | `rna_structure_predict.py` | Predict RNA secondary structure | Yes (model) | `configs/rna_structure_predict_config.json` | ✅ Ready |
 | `rna_model_evaluate.py` | Evaluate models on datasets | Yes (model) | `configs/rna_model_evaluate_config.json` | ✅ Ready |
 | `rna_model_manager.py` | Download and manage models | No | `configs/rna_model_manager_config.json` | ✅ Ready |
+| `cleanup_jobs.py` | Dry-run or remove old terminal jobs | No | - | ✅ Ready |
 
 ## Usage
 
@@ -107,6 +108,16 @@ python scripts/rna_model_manager.py --action create_samples
 
 # List available datasets
 python scripts/rna_model_manager.py --action list_datasets
+```
+
+### Job cleanup
+
+The cleanup command defaults to dry-run. Review `candidates` first, then pass
+`--apply` to delete only terminal jobs older than the retention window:
+
+```bash
+python scripts/cleanup_jobs.py --days 7
+python scripts/cleanup_jobs.py --days 7 --apply
 ```
 
 ## Configuration

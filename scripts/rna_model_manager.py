@@ -541,13 +541,13 @@ def create_sample_files(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     config_path = models_dir / "sample_config.yml"
-    if config_path.exists():
-        skipped_files.append(str(config_path))
-    else:
-        with open(config_path, 'w') as f:
+    try:
+        with open(config_path, 'x') as f:
             import yaml
             yaml.dump(sample_config, f, default_flow_style=False)
         created_files.append(str(config_path))
+    except FileExistsError:
+        skipped_files.append(str(config_path))
 
     # Create sample sequence file
     sample_sequences = [
@@ -559,13 +559,13 @@ def create_sample_files(config: Dict[str, Any]) -> Dict[str, Any]:
     ]
 
     sequences_path = data_dir / "sample_sequences.txt"
-    if sequences_path.exists():
-        skipped_files.append(str(sequences_path))
-    else:
-        with open(sequences_path, 'w') as f:
+    try:
+        with open(sequences_path, 'x') as f:
             for i, seq in enumerate(sample_sequences):
                 f.write(f">sample_sequence_{i+1}\n{seq}\n")
         created_files.append(str(sequences_path))
+    except FileExistsError:
+        skipped_files.append(str(sequences_path))
 
     return {
         "created_files": created_files,

@@ -155,7 +155,7 @@ class JobManager:
                 "script": absolute_script_path,
                 "args": args,
                 "status": JobStatus.PENDING.value,
-                "submitted_at": datetime.now().isoformat(),
+                "submitted_at": datetime.now(timezone.utc).isoformat(),
                 "started_at": None,
                 "completed_at": None,
                 "error": None,
@@ -286,20 +286,20 @@ class JobManager:
             if cancel_requested:
                 metadata["cancel_requested"] = True
                 metadata["status"] = JobStatus.CANCELLED.value
-                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
                 metadata["error"] = None
                 self._save_metadata(job_id, metadata)
                 return False
 
             if self._shutting_down or job_id in self._shutdown_requested:
                 metadata["status"] = JobStatus.FAILED.value
-                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
                 metadata["error"] = "Job interrupted by manager shutdown"
                 self._save_metadata(job_id, metadata)
                 return False
 
             metadata["status"] = JobStatus.RUNNING.value
-            metadata["started_at"] = datetime.now().isoformat()
+            metadata["started_at"] = datetime.now(timezone.utc).isoformat()
             metadata["owner_pid"] = os.getpid()
             metadata["owner_identity"] = self._process_identity(os.getpid())
             self._save_metadata(job_id, metadata)
@@ -580,7 +580,7 @@ class JobManager:
             if metadata:
                 metadata["cancel_requested"] = True
                 metadata["status"] = JobStatus.CANCELLED.value
-                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
                 metadata["error"] = None
                 try:
                     self._write_metadata_file(meta_file, metadata)
@@ -724,7 +724,7 @@ class JobManager:
                     metadata["status"] = JobStatus.FAILED.value
                     metadata["error"] = f"Process exited with code {returncode}"
 
-                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
                 try:
                     self._save_metadata(job_id, metadata)
                 except Exception as exc:
@@ -758,7 +758,7 @@ class JobManager:
                 return
             metadata["cancel_requested"] = True
             metadata["status"] = JobStatus.CANCELLED.value
-            metadata["completed_at"] = datetime.now().isoformat()
+            metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
             metadata["error"] = None
             try:
                 self._save_metadata(job_id, metadata)
@@ -778,7 +778,7 @@ class JobManager:
             if not metadata or metadata.get("status") in TERMINAL_JOB_STATUSES:
                 return
             metadata["status"] = JobStatus.FAILED.value
-            metadata["completed_at"] = datetime.now().isoformat()
+            metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
             metadata["error"] = "Job interrupted by manager shutdown"
             try:
                 self._save_metadata(job_id, metadata)
@@ -805,7 +805,7 @@ class JobManager:
                 metadata = None
             if metadata:
                 metadata["status"] = JobStatus.FAILED.value
-                metadata["completed_at"] = datetime.now().isoformat()
+                metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
                 metadata["error"] = message
                 try:
                     self._save_metadata(job_id, metadata)
@@ -1121,7 +1121,7 @@ class JobManager:
             if cleanup_error:
                 error = f"{error}; process-group cleanup failed: {cleanup_error}"
             metadata["status"] = JobStatus.FAILED.value
-            metadata["completed_at"] = datetime.now().isoformat()
+            metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
             metadata["error"] = error
             try:
                 self._write_metadata_file(metadata_path, metadata)
@@ -1313,13 +1313,25 @@ class JobManager:
         skipped = []
 
         for job_dir in sorted(self.jobs_dir.iterdir(), key=lambda p: p.name):
-            if not job_dir.is_dir() or job_dir.name == STAGING_DIRECTORY_NAME:
+            if (
+                job_dir.is_symlink()
+                or not job_dir.is_dir()
+                or job_dir.name == STAGING_DIRECTORY_NAME
+            ):
                 continue
             try:
                 resolved_job_dir = resolve_job_directory(
                     self.jobs_dir,
                     job_dir.name,
                 )
+                if resolved_job_dir.parent != self.jobs_dir.resolve():
+                    skipped.append(
+                        {
+                            "job_id": job_dir.name,
+                            "reason": "job directory is not a direct child",
+                        }
+                    )
+                    continue
                 metadata = self._load_metadata(
                     job_dir.name,
                     resolved_job_dir,
@@ -1341,7 +1353,8 @@ class JobManager:
             try:
                 timestamp = datetime.fromisoformat(str(timestamp_text))
                 if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                    timestamp = timestamp.astimezone()
+                timestamp = timestamp.astimezone(timezone.utc)
             except (TypeError, ValueError):
                 skipped.append(
                     {"job_id": job_dir.name, "reason": "missing or invalid timestamp"}
@@ -1360,7 +1373,12 @@ class JobManager:
         if apply:
             for job_id in candidates:
                 try:
+                    job_path = self.jobs_dir / job_id
+                    if job_path.is_symlink():
+                        raise ValueError("job directory became a symlink")
                     resolved = resolve_job_directory(self.jobs_dir, job_id)
+                    if resolved.parent != self.jobs_dir.resolve():
+                        raise ValueError("job directory is not a direct child")
                     shutil.rmtree(resolved)
                     removed.append(job_id)
                 except Exception as exc:

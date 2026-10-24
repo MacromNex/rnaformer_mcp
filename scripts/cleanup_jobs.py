@@ -29,7 +29,7 @@ def main(argv=None) -> int:
     manager = JobManager(args.jobs_dir) if args.jobs_dir else JobManager()
     result = manager.cleanup_jobs(max_age_days=args.days, apply=args.apply)
     print(json.dumps(result, indent=2))
-    return 0 if result["status"] in {"success", "partial"} else 1
+    return 0 if result["status"] == "success" else 1
 
 
 if __name__ == "__main__":

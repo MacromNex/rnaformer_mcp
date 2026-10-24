@@ -202,6 +202,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     except Exception as exc:
         payload = {
+            "schema_version": SCHEMA_VERSION,
             "batch_results": [],
             "total_sequences": 0,
             "successful_sequences": 0,

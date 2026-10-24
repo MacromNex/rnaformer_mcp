@@ -472,26 +472,38 @@ GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGCGCCGCCUCUGGCUUGCCGGUUCAAGUCCGGCUGCGGGCACC
 **Output Predictions (JSON):**
 ```json
 {
-  "sequence": "GCCCGCAUGGUGAAAUCGGU...",
-  "base_pairs": [[0, 75], [1, 74], [2, 73]],
-  "confidence_scores": [0.95, 0.92, 0.88],
-  "cycling_steps": 6,
-  "device": "cuda"
+  "schema_version": "1.0",
+  "result": {
+    "sequence": "GCCCGCAUGGUGAAAUCGGU...",
+    "base_pairs": [[0, 75], [1, 74], [2, 73]],
+    "confidence_scores": [0.95, 0.92, 0.88],
+    "cycling_steps": 6,
+    "device": "cuda"
+  },
+  "metadata": {
+    "model_path": "examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth"
+  }
 }
 ```
 
 **Evaluation Results (JSON):**
 ```json
 {
-  "dataset_results": {
-    "pdb_ts1": {
-      "overall_metrics": {
-        "f1_score": 0.785,
-        "mcc": 0.623,
-        "precision": 0.821,
-        "recall": 0.752
+  "schema_version": "1.0",
+  "result": {
+    "dataset_results": {
+      "pdb_ts1": {
+        "overall_metrics": {
+          "f1_score": 0.785,
+          "mcc": 0.623,
+          "precision": 0.821,
+          "recall": 0.752
+        }
       }
     }
+  },
+  "metadata": {
+    "source_file": "examples/data/test_sets.plk"
   }
 }
 ```
