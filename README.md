@@ -61,6 +61,7 @@ python -m pip install -r requirements-dev.txt
 # Clone the audited upstream source at the pinned commit
 git clone https://github.com/automl/RNAformer.git repo/RNAformer
 git -C repo/RNAformer checkout --detach 196e7dea01e5446cfbcb9e9b594cd10a8b537372
+git -C repo/RNAformer apply patches/rnaformer_fp16_mask_bias.patch
 
 # Verify the environment
 python -m pip check
