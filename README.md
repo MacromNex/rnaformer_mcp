@@ -246,6 +246,10 @@ Use predict_rna_structure with sequence "GCCCGCAUGGUGAAAUCGGUAAACACAUCGCACUAAUGC
 **Long-Running Evaluation:**
 Job IDs are 8 lowercase hexadecimal characters.
 
+`get_job_status` returns a stable envelope: top-level `status` is always
+`success` or `error` for the API call, while `job_status` is the job state
+(`pending`, `running`, `completed`, `failed`, or `cancelled`).
+
 ```
 1. Submit: submit_model_evaluation with dataset "all"
 2. Check: get_job_status with job_id "abc12345"

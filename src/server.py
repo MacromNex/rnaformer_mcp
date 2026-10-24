@@ -39,7 +39,8 @@ def get_job_status(job_id: str) -> dict:
         job_id: The job ID returned from a submit_* function
 
     Returns:
-        Dictionary with job status, timestamps, and any errors
+        Dictionary with a success/error envelope, `job_status`, timestamps,
+        and any job error
     """
     return job_manager.get_job_status(job_id)
 

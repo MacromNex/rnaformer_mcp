@@ -266,7 +266,7 @@ def test_job_operations_reject_symlinked_job_directory_escape(
     assert "do-not-read" not in json.dumps(response)
 
 
-def test_valid_job_id_keeps_existing_log_tail_behavior(tmp_path: Path) -> None:
+def test_valid_job_id_rejects_negative_log_tail(tmp_path: Path) -> None:
     from jobs.manager import JobManager
 
     jobs_dir = tmp_path / "jobs"
@@ -289,9 +289,11 @@ def test_valid_job_id_keeps_existing_log_tail_behavior(tmp_path: Path) -> None:
     result = manager.get_job_result("0123abcd")
     log = manager.get_job_log("0123abcd", tail=-1)
 
-    assert status["status"] == "completed"
+    assert status["status"] == "success"
+    assert status["job_status"] == "completed"
     assert result == {"status": "success", "result": {"value": 42}}
-    assert log["log_lines"] == ["two\n", "three\n"]
+    assert log["status"] == "error"
+    assert log["error"] == "tail must be a nonnegative integer"
 
 
 def test_status_rejects_symlinked_metadata_file(tmp_path: Path) -> None:
@@ -489,11 +491,12 @@ def test_internal_job_output_path_is_trusted(
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         status = manager.get_job_status(job_id)
-        if status["status"] in {"completed", "failed", "cancelled"}:
+        if status["job_status"] in {"completed", "failed", "cancelled"}:
             break
         time.sleep(0.02)
 
-    assert status["status"] == "completed", status
+    assert status["status"] == "success", status
+    assert status["job_status"] == "completed", status
     assert (tmp_path / "jobs" / job_id / "output.json").read_text() == "trusted"
 
 

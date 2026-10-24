@@ -51,7 +51,11 @@ def wait_for_terminal(manager, job_id: str, timeout: float = 10.0) -> dict:
     last_status = None
     while time.monotonic() < deadline:
         last_status = manager.get_job_status(job_id)
-        if last_status.get("status") in {"completed", "failed", "cancelled"}:
+        if last_status.get("job_status") in {
+            "completed",
+            "failed",
+            "cancelled",
+        }:
             return last_status
         time.sleep(0.02)
     raise AssertionError(f"job did not terminate; last status was {last_status!r}")
@@ -82,7 +86,8 @@ def test_job_manager_uses_current_interpreter_absent_from_path(
     job_id = submitted["job_id"]
     status = wait_for_terminal(manager, job_id)
 
-    assert status["status"] == "completed", status
+    assert status["status"] == "success", status
+    assert status["job_status"] == "completed", status
     result = manager.get_job_result(job_id)["result"]
     assert result["executable"] == sys.executable
     assert result["script"] == str(script.resolve())
@@ -122,7 +127,8 @@ def test_job_output_dir_is_job_scoped_published_and_staging_cleaned(
     assert output_file.name.endswith(".json")
 
     status = wait_for_terminal(manager, job_id)
-    assert status["status"] == "completed", status
+    assert status["status"] == "success", status
+    assert status["job_status"] == "completed", status
     assert json.loads(output_file.read_text())["marker"] == "published"
     assert status["output_file"] == str(output_file)
     result = manager.get_job_result(job_id)

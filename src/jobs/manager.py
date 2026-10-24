@@ -65,6 +65,9 @@ class JobStatus(Enum):
     CANCELLED = "cancelled"
 
 
+VALID_JOB_STATUSES = frozenset(status.value for status in JobStatus)
+
+
 class JobManager:
     """Manages asynchronous job execution."""
 
@@ -461,7 +464,7 @@ class JobManager:
                 logger.warning(f"Could not remove staging path {path}: {exc}")
 
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
-        """Get status of a submitted job."""
+        """Get status of a submitted job using a stable response envelope."""
         try:
             job_dir = resolve_job_directory(self.jobs_dir, job_id)
             metadata = self._load_metadata(job_id, job_dir)
@@ -472,9 +475,10 @@ class JobManager:
             return {"status": "error", "error": f"Job {job_id} not found"}
 
         result = {
+            "status": "success",
             "job_id": job_id,
             "job_name": metadata.get("job_name"),
-            "status": metadata["status"],
+            "job_status": metadata["status"],
             "submitted_at": metadata.get("submitted_at"),
             "started_at": metadata.get("started_at"),
             "completed_at": metadata.get("completed_at")
@@ -525,6 +529,12 @@ class JobManager:
 
     def get_job_log(self, job_id: str, tail: int = 50) -> Dict[str, Any]:
         """Get log output from a job."""
+        if isinstance(tail, bool) or not isinstance(tail, int) or tail < 0:
+            return {
+                "status": "error",
+                "error": "tail must be a nonnegative integer",
+            }
+
         try:
             job_dir = resolve_job_directory(self.jobs_dir, job_id)
             log_file = resolve_job_file(job_dir, "job.log")
@@ -1246,6 +1256,15 @@ class JobManager:
 
     def list_jobs(self, status: Optional[str] = None) -> Dict[str, Any]:
         """List all jobs, optionally filtered by status."""
+        if status is not None and status not in VALID_JOB_STATUSES:
+            allowed = ", ".join(sorted(VALID_JOB_STATUSES))
+            return {
+                "status": "error",
+                "error": (
+                    f"invalid job status {status!r}; expected one of: {allowed}"
+                ),
+            }
+
         jobs = []
         for job_dir in self.jobs_dir.iterdir():
             if job_dir.is_dir():

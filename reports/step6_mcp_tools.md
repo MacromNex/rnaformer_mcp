@@ -154,7 +154,7 @@ submit_batch_rna_prediction with sequences ["GCCCGCAU", "GGGCACGC", "CGCCAGGA"]
    → Returns: {"job_id": "abc12345", "status": "submitted", "message": "..."}
 
 2. Check: get_job_status with job_id "abc12345"
-   → Returns: {"status": "running", "submitted_at": "...", "started_at": "..."}
+   → Returns: {"status": "success", "job_status": "running", "submitted_at": "...", "started_at": "..."}
 
 3. Monitor: get_job_log with job_id "abc12345" and tail 20
    → Returns: {"log_lines": ["...", "..."], "total_lines": 150}

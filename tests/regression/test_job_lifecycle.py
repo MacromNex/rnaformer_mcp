@@ -197,7 +197,7 @@ def test_cancel_preserves_cancelled_status_and_kills_process_group(
     final_metadata = json.loads(metadata_path.read_text())
     assert final_metadata["cancel_requested"] is True
     assert final_metadata["status"] == "cancelled"
-    assert manager.get_job_status(job_id)["status"] == "cancelled"
+    assert manager.get_job_status(job_id)["job_status"] == "cancelled"
 
 
 def test_cancel_escalates_to_sigkill_after_grace_period(
@@ -228,7 +228,7 @@ def test_cancel_escalates_to_sigkill_after_grace_period(
     assert elapsed >= 0.15
     assert elapsed < 3.0
     assert process_group_exists(pids["parent"]) is False
-    assert manager.get_job_status(job_id)["status"] == "cancelled"
+    assert manager.get_job_status(job_id)["job_status"] == "cancelled"
 
 
 @pytest.mark.parametrize("operation", ["cancel", "shutdown"])
