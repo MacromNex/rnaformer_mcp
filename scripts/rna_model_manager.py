@@ -518,6 +518,7 @@ def create_sample_files(config: Dict[str, Any]) -> Dict[str, Any]:
     data_dir.mkdir(parents=True, exist_ok=True)
 
     created_files = []
+    skipped_files = []
 
     # Create sample config file
     sample_config = {
@@ -540,10 +541,13 @@ def create_sample_files(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     config_path = models_dir / "sample_config.yml"
-    with open(config_path, 'w') as f:
-        import yaml
-        yaml.dump(sample_config, f, default_flow_style=False)
-    created_files.append(str(config_path))
+    if config_path.exists():
+        skipped_files.append(str(config_path))
+    else:
+        with open(config_path, 'w') as f:
+            import yaml
+            yaml.dump(sample_config, f, default_flow_style=False)
+        created_files.append(str(config_path))
 
     # Create sample sequence file
     sample_sequences = [
@@ -555,14 +559,19 @@ def create_sample_files(config: Dict[str, Any]) -> Dict[str, Any]:
     ]
 
     sequences_path = data_dir / "sample_sequences.txt"
-    with open(sequences_path, 'w') as f:
-        for i, seq in enumerate(sample_sequences):
-            f.write(f">sample_sequence_{i+1}\n{seq}\n")
-    created_files.append(str(sequences_path))
+    if sequences_path.exists():
+        skipped_files.append(str(sequences_path))
+    else:
+        with open(sequences_path, 'w') as f:
+            for i, seq in enumerate(sample_sequences):
+                f.write(f">sample_sequence_{i+1}\n{seq}\n")
+        created_files.append(str(sequences_path))
 
     return {
         "created_files": created_files,
+        "skipped_files": skipped_files,
         "total_files": len(created_files),
+        "total_skipped": len(skipped_files),
         "config_path": str(config_path),
         "sequences_path": str(sequences_path)
     }
@@ -741,6 +750,10 @@ def run_rna_model_manager(
         print("Sample files created:")
         for file_path in result['created_files']:
             print(f"  {file_path}")
+        if result['skipped_files']:
+            print("Existing sample files preserved:")
+            for file_path in result['skipped_files']:
+                print(f"  {file_path}")
 
     else:
         raise ValueError(f"Unknown action: {action}")

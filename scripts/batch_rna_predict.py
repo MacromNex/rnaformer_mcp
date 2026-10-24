@@ -20,6 +20,7 @@ for _import_path in (_SRC_DIR, _SCRIPT_DIR):
 
 from path_policy import resolve_output_path
 import rnaformer_runtime
+from output_schema import SCHEMA_VERSION
 from rna_structure_predict import DEFAULT_CONFIG
 
 
@@ -145,6 +146,7 @@ def run_batch_rna_predict(
 
     failed_sequences = sum(not result["success"] for result in results)
     payload = {
+        "schema_version": SCHEMA_VERSION,
         "batch_results": results,
         "total_sequences": len(results),
         "successful_sequences": len(results) - failed_sequences,

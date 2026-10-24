@@ -38,6 +38,7 @@ import pandas as pd
 
 import rna_model_manager
 import rnaformer_runtime
+from output_schema import versioned_document
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -736,9 +737,9 @@ def run_rna_model_evaluate(
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save detailed JSON
-        output_data = {
-            'result': result,
-            'metadata': {
+        output_data = versioned_document(
+            result,
+            {
                 'model_path': model_path,
                 'config_path': config_path,
                 'source_file': fixture_metadata["source_file"],
@@ -748,8 +749,8 @@ def run_rna_model_evaluate(
                 'decode_strategy': rnaformer_runtime.DECODE_STRATEGY,
                 'cycling_applied': rnaformer_runtime.applied_cycling_steps(model),
                 'timestamp': time.time()
-            }
-        }
+            },
+        )
 
         with open(output_path, 'w') as f:
             json.dump(output_data, f, indent=2)

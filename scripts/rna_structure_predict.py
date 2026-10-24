@@ -31,6 +31,7 @@ if str(_SRC_DIR) not in sys.path:
 
 from path_policy import resolve_output_path
 import rnaformer_runtime
+from output_schema import versioned_document
 
 # ==============================================================================
 # Configuration (extracted from use case)
@@ -222,17 +223,17 @@ def run_rna_structure_predict(
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save detailed JSON
-        output_data = {
-            'result': result,
-            'metadata': {
+        output_data = versioned_document(
+            result,
+            {
                 'model_path': model_path,
                 'config_path': config_path,
                 'prediction_params': config,
                 'raw_total_pairs': result['raw_total_pairs'],
                 'decode_strategy': result['decode_strategy'],
                 'cycling_applied': result['cycling_applied'],
-            }
-        }
+            },
+        )
 
         with open(output_path, 'w') as f:
             json.dump(output_data, f, indent=2)

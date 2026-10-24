@@ -132,6 +132,10 @@ cd examples
 The example delegates to `scripts/rna_model_evaluate.py`, which evaluates the
 official `test_sets.plk` fixture. It does not generate synthetic ground truth.
 
+All generated prediction, evaluation, and batch JSON artifacts include a
+top-level `schema_version`. `create_samples` never overwrites existing sample
+files; it reports them under `skipped_files`.
+
 ### Example 3: Model Management
 ```bash
 # List available models (works without downloading)
@@ -272,6 +276,18 @@ Job IDs are 8 lowercase hexadecimal characters.
 Use manage_rna_models with action "list_models"
 Use manage_rna_models with action "download" and model_name "intra_family"
 Use manage_rna_models with action "download" and dataset_name "test_sets"
+```
+
+Terminal job directories can be inspected without deleting them:
+
+```bash
+./env/bin/python scripts/cleanup_jobs.py --days 7
+```
+
+After reviewing the candidate list, deletion requires explicit `--apply`:
+
+```bash
+./env/bin/python scripts/cleanup_jobs.py --days 7 --apply
 ```
 
 ## Core Features

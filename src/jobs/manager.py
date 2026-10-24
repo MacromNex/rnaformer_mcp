@@ -1,6 +1,7 @@
 """Job management for long-running tasks."""
 
 import json
+import math
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Tuple
 from enum import Enum
 from loguru import logger
@@ -1289,6 +1290,92 @@ class JobManager:
                         })
 
         return {"status": "success", "jobs": jobs, "total": len(jobs)}
+
+    def cleanup_jobs(
+        self,
+        max_age_days: float = 7.0,
+        apply: bool = False,
+    ) -> Dict[str, Any]:
+        """List or remove terminal jobs older than a retention window."""
+        if (
+            isinstance(max_age_days, bool)
+            or not isinstance(max_age_days, (int, float))
+            or not math.isfinite(float(max_age_days))
+            or max_age_days < 0
+        ):
+            return {
+                "status": "error",
+                "error": "max_age_days must be a finite nonnegative number",
+            }
+
+        cutoff = datetime.now(timezone.utc) - timedelta(days=float(max_age_days))
+        candidates = []
+        skipped = []
+
+        for job_dir in sorted(self.jobs_dir.iterdir(), key=lambda p: p.name):
+            if not job_dir.is_dir() or job_dir.name == STAGING_DIRECTORY_NAME:
+                continue
+            try:
+                resolved_job_dir = resolve_job_directory(
+                    self.jobs_dir,
+                    job_dir.name,
+                )
+                metadata = self._load_metadata(
+                    job_dir.name,
+                    resolved_job_dir,
+                )
+            except Exception as exc:
+                skipped.append({"job_id": job_dir.name, "reason": str(exc)})
+                continue
+            if not metadata:
+                continue
+            if metadata.get("status") not in TERMINAL_JOB_STATUSES:
+                skipped.append(
+                    {"job_id": job_dir.name, "reason": "job is not terminal"}
+                )
+                continue
+
+            timestamp_text = metadata.get("completed_at") or metadata.get(
+                "submitted_at"
+            )
+            try:
+                timestamp = datetime.fromisoformat(str(timestamp_text))
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                skipped.append(
+                    {"job_id": job_dir.name, "reason": "missing or invalid timestamp"}
+                )
+                continue
+
+            if timestamp < cutoff:
+                candidates.append(job_dir.name)
+            else:
+                skipped.append(
+                    {"job_id": job_dir.name, "reason": "within retention window"}
+                )
+
+        removed = []
+        errors = []
+        if apply:
+            for job_id in candidates:
+                try:
+                    resolved = resolve_job_directory(self.jobs_dir, job_id)
+                    shutil.rmtree(resolved)
+                    removed.append(job_id)
+                except Exception as exc:
+                    errors.append({"job_id": job_id, "error": str(exc)})
+
+        return {
+            "status": "success" if not errors else "partial",
+            "dry_run": not apply,
+            "max_age_days": float(max_age_days),
+            "cutoff": cutoff.isoformat(),
+            "candidates": candidates,
+            "removed": removed,
+            "skipped": skipped,
+            "errors": errors,
+        }
 
     def _save_metadata(self, job_id: str, metadata: Dict):
         """Save job metadata to disk."""
