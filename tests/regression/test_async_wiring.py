@@ -507,3 +507,33 @@ def test_batch_submits_static_script_and_staged_sequence_file(
                     path.rmdir()
                 except OSError:
                     pass
+
+
+def test_batch_submission_cleans_staging_when_input_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = importlib.import_module("server")
+    monkeypatch.setenv("RNAFORMER_OUTPUT_ROOT", str(tmp_path / "outputs"))
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(server.job_manager, "jobs_dir", jobs_dir)
+    real_open = open
+
+    def fail_sequences_open(file, mode="r", *args, **kwargs):
+        if Path(file).name == "sequences.fasta":
+            raise OSError("simulated disk full")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fail_sequences_open)
+
+    response = server.submit_batch_rna_prediction.fn(
+        sequences=["ACGU"],
+        output_dir="batch",
+        device="cpu",
+    )
+
+    assert response["status"] == "error"
+    assert "disk full" in response["error"]
+    staging_root = jobs_dir / ".staging"
+    assert not staging_root.exists() or not any(staging_root.iterdir())

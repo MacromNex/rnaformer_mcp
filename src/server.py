@@ -275,15 +275,16 @@ def submit_batch_rna_prediction(
     except PathPolicyError as exc:
         return {"status": "error", "error": f"Invalid output_dir: {exc}"}
 
-    temp_dir = job_manager.create_staging_directory(prefix="rna_batch_")
-    sequences_file = temp_dir / "sequences.fasta"
-
-    with open(sequences_file, 'w') as f:
-        for i, seq in enumerate(sequences):
-            f.write(f">sequence_{i+1}\n{seq}\n")
-
-    cleanup_paths = [str(sequences_file), str(temp_dir)]
+    cleanup_paths: List[str] = []
     try:
+        temp_dir = job_manager.create_staging_directory(prefix="rna_batch_")
+        sequences_file = temp_dir / "sequences.fasta"
+        cleanup_paths = [str(sequences_file), str(temp_dir)]
+
+        with open(sequences_file, 'w') as f:
+            for i, seq in enumerate(sequences):
+                f.write(f">sequence_{i+1}\n{seq}\n")
+
         response = job_manager.submit_job(
             script_path=str(SCRIPTS_DIR / "batch_rna_predict.py"),
             args={
