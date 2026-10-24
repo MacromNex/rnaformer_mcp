@@ -245,7 +245,8 @@ examples/
 ## Performance Notes
 
 - **Startup time**: ~2-3 seconds for scripts with model dependencies
-- **Memory usage**: roughly 2GB system RAM; CUDA models use hundreds of MiB
+- **Memory usage**: roughly 2GB system RAM; CUDA peak allocation ranges from
+  about 300 MiB at 100 nt to 6.56 GiB at 500 nt for the default model
 - **Device support**: Auto-detects CUDA availability, falls back to CPU
 - **Precision**: fp32 on both CPU and CUDA
 - **Lazy loading**: Repo dependencies are only loaded when needed

@@ -182,3 +182,34 @@ def test_public_docs_use_hex_job_ids_and_model_specific_sequence_limits() -> Non
     assert all("512" not in document for document in public_docs)
     assert all("batch789" not in document for document in public_docs)
     assert "500/490/200" in readme
+
+
+def test_public_docs_use_current_fastmcp_install_contract() -> None:
+    readme = (ROOT / "README.md").read_text()
+
+    assert "fastmcp install rnaformer src/server.py" not in readme
+    assert "fastmcp install mcp-json src/server.py" in readme
+    assert "fastmcp dev src/server.py" in readme
+
+
+def test_public_performance_claims_match_final_benchmark_evidence() -> None:
+    readme = (ROOT / "README.md").read_text()
+
+    assert "**F1-Score**: 0.75-0.85" not in readme
+    assert "**Solved Rate**: 10-25%" not in readme
+    assert "**Large sequences** (200-500 nt): 5-15 seconds" not in readme
+    for measured_value in ("0.6938", "0.5660", "0.5510", "27.804"):
+        assert measured_value in readme
+
+
+def test_generated_artifacts_are_ignored_by_tracked_gitignore() -> None:
+    ignore_rules = (ROOT / ".gitignore").read_text()
+
+    for pattern in (
+        "/outputs/",
+        "/examples/models/RNAformer_32M_state_dict_*.pth",
+        "/examples/models/RNAformer_32M_config_*.yml",
+        "/examples/data/test_sets.plk",
+        "/env.*/",
+    ):
+        assert pattern in ignore_rules

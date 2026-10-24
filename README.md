@@ -94,8 +94,9 @@ Add to your Claude Desktop configuration:
 ### Using with fastmcp CLI
 
 ```bash
-# Install the server for easy access
-./env/bin/fastmcp install rnaformer src/server.py
+# Generate client configuration without modifying client settings
+./env/bin/fastmcp install mcp-json src/server.py \
+    --name RNAformer --with-requirements requirements.txt
 
 # Test the server
 ./env/bin/fastmcp dev src/server.py
@@ -380,10 +381,27 @@ selectors within that fixture, not separate download names.
 ## Performance Characteristics
 
 ### Prediction Performance
-- **Small sequences** (<50 nt): <1 second
-- **Medium sequences** (50-200 nt): 1-5 seconds
-- **Large sequences** (200-500 nt): 5-15 seconds
-- **Batch evaluation**: 30-300 seconds (depends on dataset size)
+
+The following steady-state measurements used the `intra_family` model in fp32
+on a Tesla T4 with six cycling steps. First-call latency additionally includes
+model loading (typically a few seconds).
+
+| Sequence length | Median steady-state time |
+|---:|---:|
+| 100 nt | 0.842 s |
+| 200 nt | 3.468 s |
+| 300 nt | 8.552 s |
+| 400 nt | 16.434 s |
+| 500 nt | 27.804 s |
+
+The 500 nt measurement reserved approximately 7.0 GiB of GPU memory. The
+performance curve used homogeneous `A` sequences to measure compute and memory
+scaling; it is not an accuracy benchmark.
+
+Measured full-fixture evaluation times on the same device were approximately
+83 seconds for all four PDB subsets (153 samples), 2,279 seconds for the
+3,344-sample synthetic set, and 3,509 seconds for the 1,305-sample BPRNA set.
+The complete 4,802-sample benchmark took about 1 hour 38 minutes in aggregate.
 
 ### Hardware Requirements
 - **Minimum**: CPU-only, 4GB RAM
@@ -392,11 +410,23 @@ selectors within that fixture, not separate download names.
 - **Precision**: RNAformer inference runs in fp32 on CPU and CUDA; there is no
   silent half-precision fallback.
 
-### Accuracy Benchmarks
-On standard test sets:
-- **F1-Score**: 0.75-0.85 (depending on RNA type)
-- **MCC**: 0.60-0.75 (Matthews Correlation Coefficient)
-- **Solved Rate**: 10-25% (perfect predictions)
+### Measured Local Benchmark
+
+The audited full benchmark used `intra_family`, fp32, a Tesla T4, six cycling
+steps, and a confidence threshold of 0.5:
+
+| Dataset | Samples | F1 | MCC | Solved rate |
+|---|---:|---:|---:|---:|
+| `pdb_ts1` | 67 | 0.6938 | 0.6952 | 0.0000 |
+| `pdb_ts2` | 39 | 0.7713 | 0.7714 | 0.0256 |
+| `pdb_ts3` | 19 | 0.7056 | 0.7064 | 0.0000 |
+| `pdb_ts_hard` | 28 | 0.6171 | 0.6206 | 0.0000 |
+| `bprna_ts0` | 1,305 | 0.5660 | 0.5775 | 0.0352 |
+| `synthetic_test` | 3,344 | 0.5510 | 0.5546 | 0.0033 |
+
+These are measured values for this packaged model and configuration, not a
+general accuracy guarantee or a direct reproduction of every setting from the
+upstream paper.
 
 ## Troubleshooting
 
