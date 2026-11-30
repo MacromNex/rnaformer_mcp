@@ -1,0 +1,32 @@
+{
+  "mcp_name": "rnaformer_mcp",
+  "image": "rnaformer_mcp:latest",
+  "image_size": "9.98GB",
+  "gpu": true,
+  "docker_args": ["--gpus", "all", "--ipc=host"],
+  "docker_volumes": [],
+  "weights_baked": [
+    "examples/models/RNAformer_32M_state_dict_intra_family_finetuned.pth (+config.yml)",
+    "examples/models/RNAformer_32M_state_dict_inter_family_finetuned.pth (+config.yml)",
+    "examples/models/RNAformer_32M_state_dict_biophysical.pth (+config.yml; *_biophysical_model.* symlinks)",
+    "examples/models/RNAformer_32M_state_dict_bprna.pth (+config.yml)"
+  ],
+  "weights_source": "https://ml.informatik.uni-freiburg.de/research-artifacts/RNAformer/models/ (sha256 matched to the local copies)",
+  "smoke_test": {
+    "initialize": "pass",
+    "tools_list": 9,
+    "sync_call": {"tool": "manage_rna_models", "result": "pass",
+                  "evidence": "{\"status\": \"success\", \"result\": {\"models\": {\"bprna\": {\"state_dict_exists\": true, \"config_exists\": true, \"total_size_formatted\": \"60.56 MB\", \"complete\": true}, ...}}}"},
+    "async_job": {"tool": "submit_model_evaluation", "result": "fail",
+                  "note": "Fails because of a tool bug (Config(config_dict), see known_issues), not Docker."},
+    "model_check": "Upstream repo/RNAformer/infer_RNAformer.py -c 6 with the baked intra-family checkpoint runs on cuda inside the image and predicts a tRNA cloverleaf: 'Pairing index 1: [0, 1, 2, 3, 4, 5, 6, ...] / Pairing index 2: [76, 75, 74, 73, 72, 71, 70, ...]'"
+  },
+  "known_issues": [
+    "scripts/rna_structure_predict.py:188 and scripts/rna_model_evaluate.py:278: Config(config_dict) passes the dict as the first positional parameter config_file -> TypeError 'expected str, bytes or os.PathLike object, not dict' (repo/RNAformer/RNAformer/utils/configuration.py:77). It should be Config(config_dict=config_dict). predict_rna_structure, submit_batch_rna_prediction and submit_model_evaluation all fail.",
+    "Even with that fixed, scripts/rna_structure_predict.py insert_lora_layer() does not insert LoRA layers, and it ignores the recycling setting. Loading the default intra_family_finetuned checkpoint (lora: true, contains recycle_pair_norm.*) strictly will likely fail on unexpected keys. Upstream infer_RNAformer.py inserts LoRA and needs -c 6.",
+    "scripts/rna_model_manager.py: download URLs use '<base>/32M_<model>/...' paths that return 404. The working URLs are '<base>/models/<file>' (repo/RNAformer/download_all_models.sh). It also expects '*_biophysical_model.*' filenames, while upstream ships '*_biophysical.*' (the image adds symlinks).",
+    "The server prints to stdout during predict_rna_structure ('Using device: cuda', 'Input sequence length', ...). MCP clients tolerate this.",
+    "The local env/ lacks loralib. The image uses torch 2.4.1+cu121 (local 2.1.0) and does not install flash-attn: it is optional upstream (detected via pkg_resources) and the PyTorch attention path is used."
+  ],
+  "status": "partial"
+}

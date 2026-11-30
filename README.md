@@ -2,6 +2,28 @@
 
 A Model Context Protocol (MCP) server providing access to RNAformer, a deep learning model for RNA secondary structure prediction. This tool enables efficient prediction of RNA folding patterns using transformer-based architecture with recycling for iterative refinement.
 
+## Quick Start with Docker
+
+### Approach 1: Pull Pre-built Image from GitHub
+```bash
+docker pull ghcr.io/macromnex/rnaformer_mcp:latest
+claude mcp add rnaformer -- docker run -i --rm --user `id -u`:`id -g` --gpus all --ipc=host -v `pwd`:`pwd` ghcr.io/macromnex/rnaformer_mcp:latest
+```
+
+### Approach 2: Build Docker Image Locally
+```bash
+git clone https://github.com/MacromNex/rnaformer_mcp.git
+cd rnaformer_mcp
+docker build -t rnaformer_mcp:latest .
+claude mcp add rnaformer -- docker run -i --rm --user `id -u`:`id -g` --gpus all --ipc=host -v `pwd`:`pwd` rnaformer_mcp:latest
+```
+
+**Note:** Run from your project directory; `` `pwd` `` is mounted so the server can read your inputs and write outputs.
+Use absolute paths under that directory for input and output files.
+
+All four RNAformer 32M checkpoints (intra/inter-family fine-tuned, biophysical, bpRNA) are baked into
+`/app/examples/models/`.
+
 ## Quick Start
 
 ### Prerequisites
